@@ -1,0 +1,9 @@
+{
+  "global": {
+    "cmd-shift-g": "mod.open:omnidiff"
+  },
+  "mod:omnidiff": {
+    "alt-down": "omnidiff.next_chunk",
+    "alt-up": "omnidiff.prev_chunk"
+  }
+}
