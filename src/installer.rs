@@ -45,7 +45,7 @@ fn patch_layout_node(node: &mut Value) {
     if obj.get("id").and_then(Value::as_str) == Some("panel") {
         obj.insert("size".to_string(), json!({ "px": 460 }));
         obj.insert("min".to_string(), json!(300));
-        obj.insert("max".to_string(), json!(1100));
+        obj.insert("max".to_string(), json!(1600));
         obj.insert("resizable".to_string(), Value::Bool(true));
     }
     if obj.get("id").and_then(Value::as_str) == Some("changes") {
@@ -58,22 +58,28 @@ fn patch_layout_node(node: &mut Value) {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_main_js: bool) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || name_str == "gpui-kit.d.ts" || name_str == "jsconfig.json" {
+        if name_str.starts_with('.')
+            || name_str == "gpui-kit.d.ts"
+            || name_str == "jsconfig.json"
+            || (skip_main_js && name_str == "main.js")
+        {
             continue;
         }
         let s_path = entry.path();
         let d_path = dst.join(&name);
         if ty.is_dir() {
-            copy_dir_recursive(&s_path, &d_path)?;
+            copy_dir_recursive(&s_path, &d_path, false)?;
         } else if ty.is_file() {
-            fs::copy(&s_path, &d_path)?;
+            let tmp_path = dst.join(format!(".{name_str}.omnidiff-tmp"));
+            fs::copy(&s_path, &tmp_path)?;
+            fs::rename(&tmp_path, &d_path)?;
         }
     }
     Ok(())
@@ -111,17 +117,18 @@ pub fn install_with_bin_dir(
         fs::rename(&tmp_bin, &installed_bin)?;
     }
 
-    // 2. Copy mods/omnidiff to <app_home>/mods/omnidiff and stamp BIN path
+    // 2. Copy mods/omnidiff to <app_home>/mods/omnidiff and atomically stamp BIN path
     let mod_dst = app_home.join("mods").join("omnidiff");
-    copy_dir_recursive(&mod_src, &mod_dst)?;
-    let main_js_path = mod_dst.join("main.js");
-    let main_js = fs::read_to_string(&main_js_path)?;
+    copy_dir_recursive(&mod_src, &mod_dst, true)?;
+    let main_js = fs::read_to_string(mod_src.join("main.js"))?;
     let bin_escaped = installed_bin.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
     let stamped = main_js.replace(
         "const BIN = \"@HERDR_OMNIDIFF_BIN@\";",
         &format!("const BIN = \"{bin_escaped}\";"),
     );
-    fs::write(&main_js_path, stamped)?;
+    let tmp_main_js = mod_dst.join(".main.js.omnidiff-tmp");
+    fs::write(&tmp_main_js, stamped)?;
+    fs::rename(&tmp_main_js, mod_dst.join("main.js"))?;
 
     // 3. Create or update layouts/main-omnidiff.json (preserving active custom layout if it has `changes`)
     let layouts_dir = app_home.join("layouts");
@@ -180,7 +187,7 @@ pub fn install_with_bin_dir(
             );
         }
         patch_layout_node(&mut val);
-        let tmp = layouts_dir.join("main-omnidiff.json.tmp");
+        let tmp = layouts_dir.join(".main-omnidiff.json.tmp");
         fs::write(&tmp, serde_json::to_string_pretty(&val)? + "\n")?;
         fs::rename(&tmp, &cloned_layout_path)?;
         layout_patched = true;
@@ -212,7 +219,7 @@ pub fn install_with_bin_dir(
                 "cmd-shift-g".to_string(),
                 Value::String("mod.open:omnidiff".to_string()),
             );
-            let tmp = app_home.join("keys.json.tmp");
+            let tmp = app_home.join(".keys.json.tmp");
             fs::write(&tmp, serde_json::to_string_pretty(&root_keys)? + "\n")?;
             fs::rename(&tmp, &keys_path)?;
             key_bound = true;
@@ -264,7 +271,7 @@ pub fn uninstall(app_home: &Path, skip_herdr_cli: bool) -> Result<Value> {
         && g_obj.get("cmd-shift-g").and_then(Value::as_str) == Some("mod.open:omnidiff")
     {
         g_obj.remove("cmd-shift-g");
-        let tmp = app_home.join("keys.json.tmp");
+        let tmp = app_home.join(".keys.json.tmp");
         fs::write(&tmp, serde_json::to_string_pretty(&root_keys)? + "\n")?;
         fs::rename(&tmp, &keys_path)?;
     }

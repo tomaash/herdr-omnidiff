@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use similar::TextDiff;
+use similar::{Algorithm, TextDiff};
 
-use crate::diff_engine::split_lines_preserve;
+use crate::diff_engine::{map_hunk_to_index, split_lines_preserve};
 use crate::git::{git_blob, git_read, git_write, has_head, hex_sha256, repo_root, short_sha256};
 use crate::types::{TuiLaunchSpec, UndoSummary};
 
@@ -310,9 +311,9 @@ pub fn splice_line_range(
         return Ok(String::new());
     }
 
-    let keep_trailing_nl = if dest_end == dest_lines.len() && src_end > src_start && src_end == src_lines.len() {
-        src_trailing_nl
-    } else if dest_lines.is_empty() {
+    let keep_trailing_nl = if dest_lines.is_empty()
+        || (dest_end == dest_lines.len() && src_end > src_start && src_end == src_lines.len())
+    {
         src_trailing_nl
     } else {
         dest_trailing_nl
@@ -325,55 +326,147 @@ pub fn splice_line_range(
     Ok(result)
 }
 
-pub fn build_single_chunk_patch(
-    path: &str,
-    base_text: &str,
-    next_text: &str,
-    b_start: usize,
-    b_end: usize,
-    a_start: usize,
-    a_end: usize,
-) -> Result<String> {
-    let target_text = splice_line_range(base_text, b_start, b_end, next_text, a_start, a_end)?;
-    let diff = TextDiff::from_lines(base_text, &target_text);
-    let patch = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{path}"), &format!("b/{path}"))
-        .to_string();
-    Ok(patch)
+static MERGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempMergeDir(PathBuf);
+
+impl Drop for TempMergeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-fn pipe_git_apply(root: &Path, patch: &str, extra_args: &[&str]) -> Result<()> {
-    if patch.trim().is_empty() {
-        return Ok(());
+/// Performs a line-level 3-way merge (`ours`, `base`, `theirs`) via `git merge-file --stdout --theirs`,
+/// resolving any overlapping lines on the target hunk in favor of `theirs` while preserving all
+/// non-overlapping edits already staged in `ours`.
+fn merge_three_texts(root: &Path, ours: &str, base: &str, theirs: &str) -> Result<String> {
+    let seq = MERGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = TempMergeDir(std::env::temp_dir().join(format!(
+        "herdr-omnidiff-merge-{}-{now_ns}-{seq}",
+        std::process::id()
+    )));
+    fs::create_dir_all(&tmp.0)?;
+    let ours_p = tmp.0.join("ours");
+    let base_p = tmp.0.join("base");
+    let theirs_p = tmp.0.join("theirs");
+    fs::write(&ours_p, ours.as_bytes())?;
+    fs::write(&base_p, base.as_bytes())?;
+    fs::write(&theirs_p, theirs.as_bytes())?;
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("merge-file")
+        .arg("--stdout")
+        .arg("--theirs")
+        .arg(&ours_p)
+        .arg(&base_p)
+        .arg(&theirs_p)
+        .output()
+        .context("failed to spawn git merge-file")?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git merge-file failed: {}", stderr.trim());
     }
+    String::from_utf8(out.stdout).context("merged index content is not valid UTF-8")
+}
+
+fn parse_git_mode(raw: &[u8]) -> Option<String> {
+    let tok = String::from_utf8_lossy(raw)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)?;
+    if matches!(tok.as_str(), "100644" | "100755") {
+        Some(tok)
+    } else {
+        None
+    }
+}
+
+fn detect_stage_mode(root: &Path, path: &str, prev_path: &str, full: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(full)
+            && meta.is_file()
+        {
+            return if (meta.permissions().mode() & 0o111) != 0 {
+                "100755".to_string()
+            } else {
+                "100644".to_string()
+            };
+        }
+    }
+    let _ = full;
+    if let Ok(out) = git_read(root, &["ls-files", "-s", "--", path])
+        && let Some(m) = parse_git_mode(&out)
+    {
+        return m;
+    }
+    if has_head(root)
+        && let Ok(out) = git_read(root, &["ls-tree", "HEAD", "--", prev_path])
+        && let Some(m) = parse_git_mode(&out)
+    {
+        return m;
+    }
+    "100644".to_string()
+}
+
+fn detect_unstage_mode(root: &Path, path: &str, prev_path: &str) -> String {
+    if has_head(root)
+        && let Ok(out) = git_read(root, &["ls-tree", "HEAD", "--", prev_path])
+        && let Some(m) = parse_git_mode(&out)
+    {
+        return m;
+    }
+    if let Ok(out) = git_read(root, &["ls-files", "-s", "--", path])
+        && let Some(m) = parse_git_mode(&out)
+    {
+        return m;
+    }
+    "100644".to_string()
+}
+
+fn write_index_blob(root: &Path, path: &str, mode: &str, bytes: &[u8]) -> Result<()> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(root)
-        .arg("apply")
-        .arg("--cached")
-        .arg("--recount")
-        .arg("--unidiff-zero")
-        .args(extra_args)
-        .arg("-")
+        .arg("hash-object")
+        .arg("-w")
+        .arg(format!("--path={path}"))
+        .arg("--stdin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn git apply")?;
+        .context("failed to spawn git hash-object")?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(patch.as_bytes())?;
+        stdin.write_all(bytes)?;
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git apply failed: {}", stderr.trim());
+        bail!("git hash-object failed: {}", stderr.trim());
     }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() {
+        bail!("git hash-object returned empty object ID");
+    }
+    git_write(
+        root,
+        &["update-index", "--add", "--cacheinfo", mode, &oid, path],
+    )?;
+    let _ = git_write(root, &["update-index", "-q", "--refresh"]);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_chunk_sig(
     path: &str,
     before_text: &str,
@@ -412,15 +505,25 @@ fn verify_chunk_sig(
 
 // ---- Public File & Chunk Operations -----------------------------------------
 
-pub fn stage_file(cwd: &Path, path: &str) -> Result<()> {
+pub fn stage_file(cwd: &Path, path: &str, old_path: Option<&str>) -> Result<()> {
     let root = repo_root(cwd)?;
-    git_write(&root, &["add", "--", path])?;
+    if let Some(old) = old_path.filter(|o| !o.is_empty() && *o != path) {
+        git_write(&root, &["add", "--", old, path])?;
+    } else {
+        git_write(&root, &["add", "--", path])?;
+    }
     Ok(())
 }
 
-pub fn unstage_file(cwd: &Path, path: &str) -> Result<()> {
+pub fn unstage_file(cwd: &Path, path: &str, old_path: Option<&str>) -> Result<()> {
     let root = repo_root(cwd)?;
-    if has_head(&root) {
+    if let Some(old) = old_path.filter(|o| !o.is_empty() && *o != path) {
+        if has_head(&root) {
+            git_write(&root, &["restore", "--staged", "--", old, path])?;
+        } else {
+            git_write(&root, &["rm", "--cached", "-f", "--", old, path])?;
+        }
+    } else if has_head(&root) {
         git_write(&root, &["restore", "--staged", "--", path])?;
     } else {
         git_write(&root, &["rm", "--cached", "-f", "--", path])?;
@@ -459,6 +562,7 @@ pub fn stage_chunk(
     cwd: &Path,
     scope: &str,
     path: &str,
+    old_path: Option<&str>,
     b_start: usize,
     b_end: usize,
     a_start: usize,
@@ -467,54 +571,89 @@ pub fn stage_chunk(
 ) -> Result<()> {
     let root = repo_root(cwd)?;
     let full = root.join(path);
-
-    // Ensure untracked files have an intent-to-add index slot so `git apply --cached` works
-    let tracked = git_read(&root, &["ls-files", "--error-unmatch", "--", path]).is_ok();
-    if !tracked {
-        git_write(&root, &["add", "-N", "--", path])?;
-    }
-
-    let before_bytes = if scope == "all" && has_head(&root) {
-        git_blob(&root, "HEAD", path).unwrap_or_default()
-    } else {
-        git_blob(&root, "", path).unwrap_or_default()
-    };
+    let prev = old_path.filter(|s| !s.is_empty()).unwrap_or(path);
+    let wt_exists = fs::symlink_metadata(&full).is_ok();
     let after_bytes = if full.is_file() {
         fs::read(&full)?
     } else {
         Vec::new()
     };
-
-    let before_text = String::from_utf8(before_bytes).context("cannot stage hunk in binary file")?;
     let after_text = String::from_utf8(after_bytes).context("cannot stage hunk in binary file")?;
 
-    verify_chunk_sig(
-        path,
-        &before_text,
-        &after_text,
-        b_start,
-        b_end,
-        a_start,
-        a_end,
-        expected_sig,
-    )?;
+    let new_index_text = if scope == "all" {
+        let head_bytes = if has_head(&root) {
+            git_blob(&root, "HEAD", prev).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let head_text =
+            String::from_utf8(head_bytes).context("cannot stage hunk in binary file")?;
 
-    let patch = build_single_chunk_patch(
-        path,
-        &before_text,
-        &after_text,
-        b_start,
-        b_end,
-        a_start,
-        a_end,
-    )?;
+        verify_chunk_sig(
+            path,
+            &head_text,
+            &after_text,
+            b_start,
+            b_end,
+            a_start,
+            a_end,
+            expected_sig,
+        )?;
 
-    let extra: &[&str] = if scope == "all" { &["--3way"] } else { &[] };
-    pipe_git_apply(&root, &patch, extra)
+        let index_opt = git_blob(&root, "", path);
+        if index_opt.as_deref() == Some(head_text.as_bytes())
+            || (index_opt.is_none() && head_text.is_empty())
+        {
+            splice_line_range(&head_text, b_start, b_end, &after_text, a_start, a_end)?
+        } else {
+            let index_bytes = index_opt.unwrap_or_default();
+            let index_text =
+                String::from_utf8(index_bytes).context("cannot stage hunk in binary file")?;
+            let (h_lines, _) = split_lines_preserve(&head_text);
+            let (i_lines, _) = split_lines_preserve(&index_text);
+            let td = TextDiff::configure()
+                .algorithm(Algorithm::Patience)
+                .diff_slices(&h_lines, &i_lines);
+            if let Some((i_start, i_end)) = map_hunk_to_index(td.ops(), b_start, b_end) {
+                splice_line_range(&index_text, i_start, i_end, &after_text, a_start, a_end)?
+            } else {
+                let target_from_head =
+                    splice_line_range(&head_text, b_start, b_end, &after_text, a_start, a_end)?;
+                merge_three_texts(&root, &index_text, &head_text, &target_from_head)?
+            }
+        }
+    } else {
+        let index_bytes = git_blob(&root, "", prev).unwrap_or_default();
+        let index_text =
+            String::from_utf8(index_bytes).context("cannot stage hunk in binary file")?;
+
+        verify_chunk_sig(
+            path,
+            &index_text,
+            &after_text,
+            b_start,
+            b_end,
+            a_start,
+            a_end,
+            expected_sig,
+        )?;
+
+        splice_line_range(&index_text, b_start, b_end, &after_text, a_start, a_end)?
+    };
+
+    if !wt_exists && new_index_text.is_empty() {
+        git_write(&root, &["update-index", "--force-remove", "--", path])?;
+        return Ok(());
+    }
+
+    let mode = detect_stage_mode(&root, path, prev, &full);
+    write_index_blob(&root, path, &mode, new_index_text.as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn unstage_chunk(
     cwd: &Path,
+    scope: &str,
     path: &str,
     old_path: Option<&str>,
     b_start: usize,
@@ -524,38 +663,85 @@ pub fn unstage_chunk(
     expected_sig: Option<&str>,
 ) -> Result<()> {
     let root = repo_root(cwd)?;
-    let prev = old_path.unwrap_or(path);
-    let before_bytes = if has_head(&root) {
-        git_blob(&root, "HEAD", prev).unwrap_or_default()
+    let full = root.join(path);
+    let prev = old_path.filter(|s| !s.is_empty()).unwrap_or(path);
+    let head_opt = if has_head(&root) {
+        git_blob(&root, "HEAD", prev)
     } else {
-        Vec::new()
+        None
     };
-    let after_bytes = git_blob(&root, "", path).unwrap_or_default();
+    let existed_in_head = head_opt.is_some();
+    let head_bytes = head_opt.unwrap_or_default();
+    let head_text = String::from_utf8(head_bytes).context("cannot unstage hunk in binary file")?;
 
-    let before_text = String::from_utf8(before_bytes).context("cannot unstage hunk in binary file")?;
-    let after_text = String::from_utf8(after_bytes).context("cannot unstage hunk in binary file")?;
+    let new_index_text = if scope == "all" {
+        let after_bytes = if full.is_file() {
+            fs::read(&full)?
+        } else {
+            Vec::new()
+        };
+        let after_text =
+            String::from_utf8(after_bytes).context("cannot unstage hunk in binary file")?;
 
-    verify_chunk_sig(
-        path,
-        &before_text,
-        &after_text,
-        b_start,
-        b_end,
-        a_start,
-        a_end,
-        expected_sig,
-    )?;
+        verify_chunk_sig(
+            path,
+            &head_text,
+            &after_text,
+            b_start,
+            b_end,
+            a_start,
+            a_end,
+            expected_sig,
+        )?;
 
-    // Unstaging reverts ONLY `a_start..a_end` in the staged `after_text` back to `b_start..b_end`
-    let reverted_index = splice_line_range(&after_text, a_start, a_end, &before_text, b_start, b_end)?;
-    let diff = TextDiff::from_lines(after_text.as_str(), reverted_index.as_str());
-    let patch = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{path}"), &format!("b/{path}"))
-        .to_string();
+        let index_opt = git_blob(&root, "", path);
+        if !existed_in_head && index_opt.is_none() {
+            return Ok(());
+        }
+        let index_bytes = index_opt.unwrap_or_default();
+        if existed_in_head && index_bytes == head_text.as_bytes() {
+            return Ok(());
+        }
+        let index_text =
+            String::from_utf8(index_bytes).context("cannot unstage hunk in binary file")?;
+        let (h_lines, _) = split_lines_preserve(&head_text);
+        let (i_lines, _) = split_lines_preserve(&index_text);
+        let td = TextDiff::configure()
+            .algorithm(Algorithm::Patience)
+            .diff_slices(&h_lines, &i_lines);
+        if let Some((i_start, i_end)) = map_hunk_to_index(td.ops(), b_start, b_end) {
+            splice_line_range(&index_text, i_start, i_end, &head_text, b_start, b_end)?
+        } else {
+            let head_with_chunk =
+                splice_line_range(&head_text, b_start, b_end, &after_text, a_start, a_end)?;
+            merge_three_texts(&root, &index_text, &head_with_chunk, &head_text)?
+        }
+    } else {
+        let index_bytes = git_blob(&root, "", path).unwrap_or_default();
+        let index_text =
+            String::from_utf8(index_bytes).context("cannot unstage hunk in binary file")?;
 
-    pipe_git_apply(&root, &patch, &[])
+        verify_chunk_sig(
+            path,
+            &head_text,
+            &index_text,
+            b_start,
+            b_end,
+            a_start,
+            a_end,
+            expected_sig,
+        )?;
+
+        splice_line_range(&index_text, a_start, a_end, &head_text, b_start, b_end)?
+    };
+
+    if !existed_in_head && new_index_text.is_empty() {
+        git_write(&root, &["update-index", "--force-remove", "--", path])?;
+        return Ok(());
+    }
+
+    let mode = detect_unstage_mode(&root, path, prev);
+    write_index_blob(&root, path, &mode, new_index_text.as_bytes())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,6 +818,7 @@ pub fn revert_chunk(
     }
 
     atomic_write_file(&full, reverted_text.as_bytes(), None)?;
+    let _ = git_write(&root, &["update-index", "-q", "--refresh"]);
     Ok(())
 }
 

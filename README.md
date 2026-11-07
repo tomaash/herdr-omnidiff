@@ -13,13 +13,14 @@ An AST-aware, content-aware Git diff & hunk-staging replacement mod for [Herdr](
   - Native Picture diff cards (side-by-side before/after previews, changed pixel percentages, bounding boxes) and Container diff cards (`ZIP`, `TAR`, `DOCX`, `EPUB`, `ODT`).
   - Automatic pure-Rust Patience fallback when `omnidiff` is unavailable or `large_residual` triggers.
 - **Full Change Acceptance, Rejection & Agent Review Workflow**:
-  - **Hunk-level Stage / Unstage** (`s` / `u`): Applies individual hunks directly to the Git index (`git apply --cached --recount --unidiff-zero`) — including untracked files.
+  - **Hunk-level Stage / Unstage** (`s` / `u`): Applies individual hunks directly to the Git index (`git hash-object` + `git update-index` with Patience/3-way index mapping) across both `All` and `Unstaged`/`Staged` scopes — including adjacent hunks, partially-staged files, untracked files, deletions, and renames.
   - **Hunk-level Revert & File Discard with Undo Journal** (`x` / `z`): Reverts hunks in the working tree with SHA-256 optimistic concurrency protection so concurrent agent edits are never clobbered, backed by a persistent 25-entry Undo stack.
   - **Agent Code Review Checkmarks** (`v` or right-click row): Mark hunks/files `✓ Reviewed`, keyed by content hash so subsequent agent edits automatically re-flag modified hunks.
   - **1-Click Interactive OmniDiff TUI** (`t`): Opens full interactive `omnidiff` (with Kitty terminal image diff modes) in a split terminal pane or new tab.
-- **Dual Docked + Floating Side-by-Side Modes**:
-  - Replaces `changes` in `layouts/main-omnidiff.json` (`460px` default right panel, resizable up to `1100px`; switches from Unified to Side-by-Side automatically at `>= 720px`).
-  - Global `cmd-shift-g` opens a `1180px`-wide (`86%` height) draggable Side-by-Side window over any layout.
+- **Dual Docked + Wide Floating Side-by-Side Modes**:
+  - Replaces `changes` in `layouts/main-omnidiff.json` (`460px` default right panel, resizable up to `1600px`; switches from Unified to Side-by-Side automatically once the diff pane has `>= 920px` of width).
+  - Global `cmd-shift-g` opens a wide (`94%` window width × `90%` height) draggable Side-by-Side window over any layout.
+  - Sticky-gutter synchronized horizontal scrolling (2-finger trackpad swipe, `Shift` + wheel, draggable bottom scrollbar, `←`/`→` or `h`/`l` keys) plus 1-click / `w` Soft Line Wrap so code context is never clipped.
 
 ## Requirements
 
@@ -60,6 +61,9 @@ Switches back to `main`, removes `mods/omnidiff`, `layouts/main-omnidiff.json`, 
 | `v` / Right-click | Toggle `✓ Reviewed` on active hunk |
 | `m` | Jump to moved (`⇄`) counterpart hunk |
 | `Tab` | Toggle Unified / Side-by-Side Split view |
+| `w` | Toggle Soft Line Wrap vs horizontal scroll |
+| `←` / `→` or `h` / `l` | Pan diff horizontally (`0` / `$` for start / end of line) |
+| `b` | Collapse / expand file list |
 | `t` | Open current diff or repo review in interactive `omnidiff` TUI |
 | `r` | Refresh Git status |
 | `Esc` | Blur commit input or close floating OmniDiff window |

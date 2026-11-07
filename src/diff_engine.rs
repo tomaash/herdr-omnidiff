@@ -1,6 +1,9 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use similar::{Algorithm, DiffOp, TextDiff};
@@ -76,6 +79,127 @@ pub fn split_lines_preserve(text: &str) -> (Vec<&str>, bool) {
     (lines, trailing_nl)
 }
 
+/// Maps a base (`HEAD`) line range `b_start..b_end` onto the corresponding line range
+/// `i_start..i_end` in the Git index using Patience `DiffOp`s between `base` and `index`.
+/// Returns `None` only when a single non-equal index edit straddles `b_start` or `b_end`.
+pub fn map_hunk_to_index(ops: &[DiffOp], b_start: usize, b_end: usize) -> Option<(usize, usize)> {
+    if b_start == b_end {
+        let p = b_start;
+        if ops.is_empty() {
+            return if p == 0 { Some((0, 0)) } else { None };
+        }
+        for op in ops {
+            match *op {
+                DiffOp::Delete {
+                    old_index, old_len, ..
+                }
+                | DiffOp::Replace {
+                    old_index, old_len, ..
+                } => {
+                    if old_index <= p && p <= old_index + old_len {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for op in ops {
+            if let DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } = *op
+                && old_index == p
+            {
+                return Some((new_index, new_index + new_len));
+            }
+        }
+        for op in ops {
+            if let DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } = *op
+                && old_index <= p
+                && p <= old_index + len
+            {
+                let pos = new_index + (p - old_index);
+                return Some((pos, pos));
+            }
+        }
+        return None;
+    }
+
+    let mut range: Option<(usize, usize)> = None;
+    let mut extend = |s: usize, e: usize| {
+        range = Some(match range {
+            None => (s, e),
+            Some((lo, hi)) => (lo.min(s), hi.max(e)),
+        });
+    };
+
+    for op in ops {
+        match *op {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => {
+                let (oh0, oh1) = (old_index, old_index + len);
+                if oh1 > b_start && oh0 < b_end {
+                    let cs = b_start.max(oh0);
+                    let ce = b_end.min(oh1);
+                    extend(new_index + (cs - oh0), new_index + (ce - oh0));
+                }
+            }
+            DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } => {
+                let (oh0, oh1) = (old_index, old_index + old_len);
+                if (oh0 < b_start && b_start < oh1) || (oh0 < b_end && b_end < oh1) {
+                    return None;
+                }
+                if oh1 > b_start && oh0 < b_end {
+                    extend(new_index, new_index);
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let (oh0, oh1) = (old_index, old_index + old_len);
+                if (oh0 < b_start && b_start < oh1) || (oh0 < b_end && b_end < oh1) {
+                    return None;
+                }
+                if oh1 > b_start && oh0 < b_end {
+                    extend(new_index, new_index + new_len);
+                }
+            }
+            DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } => {
+                if b_start < old_index && old_index < b_end {
+                    extend(new_index, new_index + new_len);
+                }
+            }
+        }
+    }
+
+    range
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexSnapshot<'a> {
+    pub text: Option<&'a str>,
+    pub wt_exists: bool,
+}
+
 fn decode_text(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len().is_multiple_of(2) {
         let units: Vec<u16> = bytes[2..]
@@ -149,10 +273,12 @@ pub fn slice_line_segments(
         for &(s, e, op) in spans {
             let cs = line.floor_char_boundary(s.min(trimmed_byte_len));
             let ce = line.floor_char_boundary(e.min(trimmed_byte_len));
-            if cs <= start && end <= ce && cs < ce {
-                if chosen.is_none_or(|prev| op_priority(op) >= op_priority(prev)) {
-                    chosen = Some(op);
-                }
+            if cs <= start
+                && end <= ce
+                && cs < ce
+                && chosen.is_none_or(|prev| op_priority(op) >= op_priority(prev))
+            {
+                chosen = Some(op);
             }
         }
 
@@ -266,12 +392,64 @@ fn build_row_annotations(
     rows
 }
 
+const MAX_AST_CACHE_FILES: usize = 48;
+const TRIM_AST_CACHE_TO: usize = 32;
+static AST_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn preset_cache_slug(preset: &str) -> &'static str {
+    match preset {
+        "minimal" => "minimal",
+        "full" => "full",
+        _ => "default",
+    }
+}
+
+pub(crate) fn ast_cache_path(app_home: &Path, file_sig: &str, preset: &str) -> std::path::PathBuf {
+    app_home
+        .join("data")
+        .join("omnidiff")
+        .join("scratch")
+        .join("ast-cache")
+        .join(format!("{file_sig}-{}.json", preset_cache_slug(preset)))
+}
+
+fn prune_ast_cache(cache_dir: &Path) {
+    let Ok(rd) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(SystemTime, std::path::PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if !s.ends_with(".json") || s.starts_with('.') {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if entries.len() <= MAX_AST_CACHE_FILES {
+        return;
+    }
+    entries.sort_unstable_by_key(|(mtime, _)| *mtime);
+    let excess = entries.len() - TRIM_AST_CACHE_TO;
+    for (_, p) in entries.into_iter().take(excess) {
+        let _ = fs::remove_file(p);
+    }
+}
+
 fn run_omnidiff_cli(
     bin: &str,
     before_path: &Path,
     after_path: &Path,
     preset: &str,
-) -> Option<OmniDiffJson> {
+) -> Option<(OmniDiffJson, Vec<u8>)> {
     let mut cmd = Command::new(bin);
     cmd.arg("--mode").arg("json");
     match preset {
@@ -288,7 +466,37 @@ fn run_omnidiff_cli(
     if !out.status.success() && out.status.code() != Some(1) {
         return None;
     }
-    serde_json::from_slice::<OmniDiffJson>(&out.stdout).ok()
+    let parsed = serde_json::from_slice::<OmniDiffJson>(&out.stdout).ok()?;
+    Some((parsed, out.stdout))
+}
+
+fn load_or_run_omnidiff(
+    app_home: &Path,
+    bin: &str,
+    before_path: &Path,
+    after_path: &Path,
+    preset: &str,
+    file_sig: &str,
+) -> Option<OmniDiffJson> {
+    let cache_file = ast_cache_path(app_home, file_sig, preset);
+    if let Ok(bytes) = fs::read(&cache_file)
+        && let Ok(cached) = serde_json::from_slice::<OmniDiffJson>(&bytes)
+    {
+        return Some(cached);
+    }
+
+    let (parsed, raw_stdout) = run_omnidiff_cli(bin, before_path, after_path, preset)?;
+    if let Some(cache_dir) = cache_file.parent()
+        && fs::create_dir_all(cache_dir).is_ok()
+    {
+        let seq = AST_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache_dir.join(format!(".tmp-{}-{seq}.json", std::process::id()));
+        if fs::write(&tmp, &raw_stdout).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
+            prune_ast_cache(cache_dir);
+        }
+    }
+    Some(parsed)
 }
 
 pub struct DiffParams<'a> {
@@ -339,8 +547,16 @@ pub fn compute_diff(params: &DiffParams<'_>) -> Result<DiffResponse> {
     let within_cap =
         mat.before_bytes.len() <= MAX_OMNIDIFF_BYTES && mat.after_bytes.len() <= MAX_OMNIDIFF_BYTES;
     let omni_opt = if within_cap {
-        find_omnidiff_bin()
-            .and_then(|bin| run_omnidiff_cli(&bin, &mat.before_path, &mat.after_path, params.preset))
+        find_omnidiff_bin().and_then(|bin| {
+            load_or_run_omnidiff(
+                params.app_home,
+                &bin,
+                &mat.before_path,
+                &mat.after_path,
+                params.preset,
+                &file_sig,
+            )
+        })
     } else {
         None
     };
@@ -393,14 +609,20 @@ pub fn compute_diff(params: &DiffParams<'_>) -> Result<DiffResponse> {
 
     let before_text = before_text_opt.context("missing before text")?;
     let after_text = after_text_opt.context("missing after text")?;
+    let index_text_decoded = mat.index_bytes.as_deref().and_then(decode_text);
+    let index_snap = IndexSnapshot {
+        text: index_text_decoded.as_deref(),
+        wt_exists: mat.wt_exists,
+    };
 
-    Ok(build_text_diff_response(
+    Ok(build_text_diff_response_with_index(
         &root_str,
         params.path,
         params.old_path,
         params.scope,
         &before_text,
         &after_text,
+        Some(index_snap),
         omni_opt,
         engine,
         mat.worktree_sha256,
@@ -412,7 +634,7 @@ pub fn compute_diff(params: &DiffParams<'_>) -> Result<DiffResponse> {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn build_text_diff_response(
     root_str: &str,
     path: &str,
@@ -429,8 +651,88 @@ pub fn build_text_diff_response(
     context_lines: usize,
     expanded_folds: &HashSet<String>,
 ) -> DiffResponse {
+    build_text_diff_response_with_index(
+        root_str,
+        path,
+        old_path,
+        scope,
+        before_text,
+        after_text,
+        None,
+        omni_opt,
+        engine,
+        file_sha256,
+        file_sig,
+        file_reviewed,
+        reviewed_chunks,
+        context_lines,
+        expanded_folds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_text_diff_response_with_index(
+    root_str: &str,
+    path: &str,
+    old_path: Option<&str>,
+    scope: &str,
+    before_text: &str,
+    after_text: &str,
+    index_snap: Option<IndexSnapshot<'_>>,
+    omni_opt: Option<OmniDiffJson>,
+    engine: String,
+    file_sha256: Option<String>,
+    file_sig: String,
+    file_reviewed: bool,
+    reviewed_chunks: &HashSet<String>,
+    context_lines: usize,
+    expanded_folds: &HashSet<String>,
+) -> DiffResponse {
     let (before_lines, _) = split_lines_preserve(before_text);
     let (after_lines, _) = split_lines_preserve(after_text);
+
+    enum AllStageState<'b> {
+        AllStaged,
+        AllUnstaged,
+        Partial {
+            idx_lines: Vec<&'b str>,
+            ops: Vec<DiffOp>,
+        },
+    }
+    let all_stage_state = if scope == "all" {
+        match index_snap {
+            None => AllStageState::AllUnstaged,
+            Some(snap) if !snap.wt_exists => {
+                if snap.text.is_none() {
+                    AllStageState::AllStaged
+                } else {
+                    AllStageState::AllUnstaged
+                }
+            }
+            Some(IndexSnapshot { text: None, .. }) => AllStageState::AllUnstaged,
+            Some(IndexSnapshot {
+                text: Some(idx_text),
+                ..
+            }) => {
+                if idx_text == after_text {
+                    AllStageState::AllStaged
+                } else if idx_text == before_text {
+                    AllStageState::AllUnstaged
+                } else {
+                    let (idx_lines, _) = split_lines_preserve(idx_text);
+                    let hi = TextDiff::configure()
+                        .algorithm(Algorithm::Patience)
+                        .diff_slices(&before_lines, &idx_lines);
+                    AllStageState::Partial {
+                        ops: hi.ops().to_vec(),
+                        idx_lines,
+                    }
+                }
+            }
+        }
+    } else {
+        AllStageState::AllUnstaged
+    };
 
     let mut counts = ChangeCounts::default();
     let (language, encoding, summary, large_residual, mut b_ann, mut a_ann) =
@@ -627,8 +929,7 @@ pub fn build_text_diff_response(
         let mut move_to: Option<(usize, usize)> = None;
         let mut move_from: Option<(usize, usize)> = None;
 
-        for r in blk.b_start..blk.b_end {
-            let ann = &b_ann[r];
+        for ann in &b_ann[blk.b_start..blk.b_end] {
             if ann.has_delete {
                 del += 1;
             }
@@ -652,8 +953,7 @@ pub fn build_text_diff_response(
                 });
             }
         }
-        for r in blk.a_start..blk.a_end {
-            let ann = &a_ann[r];
+        for ann in &a_ann[blk.a_start..blk.a_end] {
             if ann.has_insert {
                 add += 1;
             }
@@ -708,6 +1008,21 @@ pub fn build_text_diff_response(
         let review_key = make_chunk_review_key(root_str, path, &signature);
         let reviewed = file_reviewed || reviewed_chunks.contains(&review_key);
         let patchable = before_lines[blk.b_start..blk.b_end] != after_lines[blk.a_start..blk.a_end];
+        let staged = if scope == "staged" {
+            true
+        } else if scope == "all" && patchable {
+            match &all_stage_state {
+                AllStageState::AllStaged => true,
+                AllStageState::AllUnstaged => false,
+                AllStageState::Partial { idx_lines, ops } => {
+                    map_hunk_to_index(ops, blk.b_start, blk.b_end).is_some_and(|(is, ie)| {
+                        idx_lines[is..ie] == after_lines[blk.a_start..blk.a_end]
+                    })
+                }
+            }
+        } else {
+            false
+        };
 
         chunks.push(ChunkInfo {
             index: idx,
@@ -716,6 +1031,7 @@ pub fn build_text_diff_response(
             a_start: blk.a_start,
             a_end: blk.a_end,
             patchable,
+            staged,
             breadcrumb: ref_text.map(|s| {
                 if s.chars().count() > 72 {
                     format!("{}…", s.chars().take(72).collect::<String>())
@@ -789,6 +1105,7 @@ pub fn build_text_diff_response(
                         breadcrumb: None,
                         move_hint: None,
                         target_chunk: None,
+                        staged: None,
                         reviewed: None,
                         old_no: None,
                         new_no: None,
@@ -806,6 +1123,7 @@ pub fn build_text_diff_response(
                         breadcrumb: None,
                         move_hint: None,
                         target_chunk: None,
+                        staged: None,
                         reviewed: None,
                         left: None,
                         right: None,
@@ -839,6 +1157,7 @@ pub fn build_text_diff_response(
                     breadcrumb: None,
                     move_hint: None,
                     target_chunk: None,
+                    staged: None,
                     reviewed: None,
                     old_no: Some(br + 1),
                     new_no: Some(ar + 1),
@@ -856,6 +1175,7 @@ pub fn build_text_diff_response(
                     breadcrumb: None,
                     move_hint: None,
                     target_chunk: None,
+                    staged: None,
                     reviewed: None,
                     left: Some(SplitCell {
                         line_no: br + 1,
@@ -891,6 +1211,7 @@ pub fn build_text_diff_response(
                     breadcrumb: None,
                     move_hint: None,
                     target_chunk: None,
+                    staged: None,
                     reviewed: None,
                     old_no: None,
                     new_no: None,
@@ -908,6 +1229,7 @@ pub fn build_text_diff_response(
                     breadcrumb: None,
                     move_hint: None,
                     target_chunk: None,
+                    staged: None,
                     reviewed: None,
                     left: None,
                     right: None,
@@ -962,6 +1284,7 @@ pub fn build_text_diff_response(
             breadcrumb: c_ref.breadcrumb.clone(),
             move_hint: move_hint.clone(),
             target_chunk,
+            staged: Some(c_ref.staged),
             reviewed: Some(c_ref.reviewed),
             old_no: None,
             new_no: None,
@@ -979,6 +1302,7 @@ pub fn build_text_diff_response(
             breadcrumb: c_ref.breadcrumb.clone(),
             move_hint,
             target_chunk,
+            staged: Some(c_ref.staged),
             reviewed: Some(c_ref.reviewed),
             left: None,
             right: None,
@@ -1009,6 +1333,7 @@ pub fn build_text_diff_response(
                 breadcrumb: None,
                 move_hint: None,
                 target_chunk: None,
+                staged: None,
                 reviewed: None,
                 old_no: Some(br + 1),
                 new_no: None,
@@ -1046,6 +1371,7 @@ pub fn build_text_diff_response(
                 breadcrumb: None,
                 move_hint: None,
                 target_chunk: None,
+                staged: None,
                 reviewed: None,
                 old_no: None,
                 new_no: Some(ar + 1),
@@ -1075,6 +1401,7 @@ pub fn build_text_diff_response(
                 breadcrumb: None,
                 move_hint: None,
                 target_chunk: None,
+                staged: None,
                 reviewed: None,
                 left: l_iter.next(),
                 right: r_iter.next(),

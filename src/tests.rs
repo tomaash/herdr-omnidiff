@@ -6,7 +6,8 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use crate::actions::{
-    discard_file, pop_undo, revert_chunk, stage_chunk, toggle_review, unstage_chunk,
+    discard_file, pop_undo, revert_chunk, stage_chunk, stage_file, toggle_review, unstage_chunk,
+    unstage_file,
 };
 use crate::diff_engine::{
     DiffParams, build_text_diff_response, compute_diff, slice_line_segments,
@@ -282,6 +283,7 @@ pub fn omega(y: i32) -> i32 {
         root,
         "unstaged",
         "src/lib.rs",
+        None,
         c0.b_start,
         c0.b_end,
         c0.a_start,
@@ -327,6 +329,7 @@ pub fn omega(y: i32) -> i32 {
     let sc0 = &staged_diff.chunks[0];
     unstage_chunk(
         root,
+        "staged",
         "src/lib.rs",
         None,
         sc0.b_start,
@@ -358,6 +361,7 @@ pub fn omega(y: i32) -> i32 {
         root,
         "unstaged",
         "notes.md",
+        None,
         uc.b_start,
         uc.b_end,
         uc.a_start,
@@ -497,4 +501,403 @@ fn installer_patches_layout_stamps_bin_and_uninstalls_cleanly() {
     assert!(!home.join("layouts/main-omnidiff.json").exists());
     let keys_after = fs::read_to_string(home.join("keys.json")).unwrap();
     assert!(!keys_after.contains("mod.open:omnidiff"));
+}
+
+#[test]
+fn scope_all_adjacent_partial_deleted_untracked_and_renamed_staging() {
+    let (repo, app_home) = init_sample_repo();
+    let root = repo.path();
+    let home = app_home.path();
+    let folds = HashSet::new();
+
+    // 1. Two hunks separated by ONLY 1 unchanged line in `scope = "all"` (previously failed `--3way` + context=3!)
+    let base_swift = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n";
+    fs::write(root.join("FlowMainView.swift"), base_swift).unwrap();
+    git(root, &["add", "FlowMainView.swift"]);
+    git(root, &["commit", "-m", "Add FlowMainView.swift"]);
+
+    // Stage an initial v1 edit on line 4, then edit BOTH line 2 and line 4 (to v2) in worktree
+    let v1_swift = "line 1\nline 2\nline 3\nline 4 staged v1\nline 5\nline 6\n";
+    fs::write(root.join("FlowMainView.swift"), v1_swift).unwrap();
+    git(root, &["add", "FlowMainView.swift"]);
+
+    let v2_swift = "line 1\nline 2 edited\nline 3\nline 4 edited v2\nline 5\nline 6\n";
+    fs::write(root.join("FlowMainView.swift"), v2_swift).unwrap();
+
+    let d_all = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "FlowMainView.swift",
+        old_path: None,
+        commit_hash: None,
+        preset: "minimal",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    assert_eq!(d_all.chunks.len(), 2, "expected 2 adjacent chunks 1 line apart");
+    assert!(!d_all.chunks[0].staged);
+    assert!(!d_all.chunks[1].staged, "v1 != v2 so chunk 1 is not yet fully staged");
+
+    // Stage chunk 0 in `all` scope while chunk 1 already has v1 in index 1 line away!
+    let c0 = &d_all.chunks[0];
+    stage_chunk(
+        root,
+        "all",
+        "FlowMainView.swift",
+        None,
+        c0.b_start,
+        c0.b_end,
+        c0.a_start,
+        c0.a_end,
+        Some(&c0.signature),
+    )
+    .unwrap();
+
+    // Re-staging chunk 0 idempotently in `all` scope must succeed (never fail git apply)
+    stage_chunk(
+        root,
+        "all",
+        "FlowMainView.swift",
+        None,
+        c0.b_start,
+        c0.b_end,
+        c0.a_start,
+        c0.a_end,
+        Some(&c0.signature),
+    )
+    .unwrap();
+
+    let d_mid = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "FlowMainView.swift",
+        old_path: None,
+        commit_hash: None,
+        preset: "minimal",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    assert!(d_mid.chunks[0].staged, "chunk 0 should now be marked staged");
+    assert!(!d_mid.chunks[1].staged, "chunk 1 still has v1 in index vs v2 on disk");
+
+    // Stage chunk 1 (upgrading v1 -> v2 in index!)
+    let c1 = &d_mid.chunks[1];
+    stage_chunk(
+        root,
+        "all",
+        "FlowMainView.swift",
+        None,
+        c1.b_start,
+        c1.b_end,
+        c1.a_start,
+        c1.a_end,
+        Some(&c1.signature),
+    )
+    .unwrap();
+
+    let d_both = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "FlowMainView.swift",
+        old_path: None,
+        commit_hash: None,
+        preset: "minimal",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    assert!(d_both.chunks.iter().all(|c| c.staged));
+    assert_eq!(load_status(root, home, 5).unwrap().unstaged.len(), 0);
+
+    // Unstage ONLY chunk 0 directly from `all` scope while keeping chunk 1 (`v2`) staged!
+    let c0_staged = &d_both.chunks[0];
+    unstage_chunk(
+        root,
+        "all",
+        "FlowMainView.swift",
+        None,
+        c0_staged.b_start,
+        c0_staged.b_end,
+        c0_staged.a_start,
+        c0_staged.a_end,
+        Some(&c0_staged.signature),
+    )
+    .unwrap();
+
+    let d_after_unstage = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "FlowMainView.swift",
+        old_path: None,
+        commit_hash: None,
+        preset: "minimal",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    assert!(!d_after_unstage.chunks[0].staged);
+    assert!(d_after_unstage.chunks[1].staged);
+
+    // 2. Untracked file staged & unstaged in `all` scope returns cleanly to untracked (`staged` empty)
+    fs::write(root.join("brand_new.txt"), "hello\nworld\n").unwrap();
+    let d_new = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "brand_new.txt",
+        old_path: None,
+        commit_hash: None,
+        preset: "default",
+        context_lines: 2,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    let nc = &d_new.chunks[0];
+    stage_chunk(
+        root,
+        "all",
+        "brand_new.txt",
+        None,
+        nc.b_start,
+        nc.b_end,
+        nc.a_start,
+        nc.a_end,
+        Some(&nc.signature),
+    )
+    .unwrap();
+    assert!(
+        load_status(root, home, 5)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|f| f.path == "brand_new.txt")
+    );
+    unstage_chunk(
+        root,
+        "all",
+        "brand_new.txt",
+        None,
+        nc.b_start,
+        nc.b_end,
+        nc.a_start,
+        nc.a_end,
+        Some(&nc.signature),
+    )
+    .unwrap();
+    let st_untracked_restored = load_status(root, home, 5).unwrap();
+    assert!(
+        !st_untracked_restored
+            .staged
+            .iter()
+            .any(|f| f.path == "brand_new.txt"),
+        "unstaging only hunk of new file must remove it from index"
+    );
+    assert!(
+        st_untracked_restored
+            .unstaged
+            .iter()
+            .any(|f| f.path == "brand_new.txt" && f.untracked)
+    );
+    fs::remove_file(root.join("brand_new.txt")).unwrap();
+
+    // 3. Deleted file hunk staging removes entry from index (`D`), and unstaging restores `HEAD`
+    fs::remove_file(root.join("src/lib.rs")).unwrap();
+    let d_del = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "src/lib.rs",
+        old_path: None,
+        commit_hash: None,
+        preset: "default",
+        context_lines: 2,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    let dc = &d_del.chunks[0];
+    stage_chunk(
+        root,
+        "all",
+        "src/lib.rs",
+        None,
+        dc.b_start,
+        dc.b_end,
+        dc.a_start,
+        dc.a_end,
+        Some(&dc.signature),
+    )
+    .unwrap();
+    let st_del = load_status(root, home, 5).unwrap();
+    assert!(
+        st_del
+            .staged
+            .iter()
+            .any(|f| f.path == "src/lib.rs" && f.status == "D")
+    );
+    assert!(
+        !st_del.unstaged.iter().any(|f| f.path == "src/lib.rs"),
+        "deleted file must not remain unstaged after staging deletion hunk"
+    );
+    unstage_chunk(
+        root,
+        "all",
+        "src/lib.rs",
+        None,
+        dc.b_start,
+        dc.b_end,
+        dc.a_start,
+        dc.a_end,
+        Some(&dc.signature),
+    )
+    .unwrap();
+    let st_del_unstaged = load_status(root, home, 5).unwrap();
+    assert!(!st_del_unstaged.staged.iter().any(|f| f.path == "src/lib.rs"));
+    assert!(st_del_unstaged.unstaged.iter().any(|f| f.path == "src/lib.rs"));
+    git(root, &["checkout", "HEAD", "--", "src/lib.rs"]);
+
+    // 4. Renamed file (`git mv`) hunk staging in `all` scope + rename unstaging
+    git(root, &["checkout", "HEAD", "--", "FlowMainView.swift"]);
+    git(root, &["mv", "FlowMainView.swift", "RenamedView.swift"]);
+    fs::write(
+        root.join("RenamedView.swift"),
+        "line 1\nline 2 renamed edit\nline 3\nline 4\nline 5\nline 6\n",
+    )
+    .unwrap();
+    let d_ren = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "RenamedView.swift",
+        old_path: Some("FlowMainView.swift"),
+        commit_hash: None,
+        preset: "minimal",
+        context_lines: 2,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    let rc = &d_ren.chunks[0];
+    stage_chunk(
+        root,
+        "all",
+        "RenamedView.swift",
+        Some("FlowMainView.swift"),
+        rc.b_start,
+        rc.b_end,
+        rc.a_start,
+        rc.a_end,
+        Some(&rc.signature),
+    )
+    .unwrap();
+    assert!(
+        !load_status(root, home, 5)
+            .unwrap()
+            .unstaged
+            .iter()
+            .any(|f| f.path == "RenamedView.swift")
+    );
+    unstage_file(root, "RenamedView.swift", Some("FlowMainView.swift")).unwrap();
+    assert_eq!(load_status(root, home, 5).unwrap().staged.len(), 0);
+    stage_file(root, "RenamedView.swift", Some("FlowMainView.swift")).unwrap();
+    assert!(
+        load_status(root, home, 5)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|f| f.path == "RenamedView.swift" && f.status == "R")
+    );
+}
+
+#[test]
+fn combined_raw_numstat_parser_and_ast_cache() {
+    let raw = [
+        b":100644 100644 4cb29ea f384549 R073".as_slice(),
+        b"a.txt",
+        b"a_ren.txt",
+        b":000000 100644 0000000 0000000 U",
+        b"conflict.rs",
+        b":100644 100644 ba2906d 0000000 M",
+        b"conflict.rs",
+        b":100644 100644 8352675 0000000 M",
+        b":weird.bin",
+        b"1\t0\t",
+        b"a.txt",
+        b"a_ren.txt",
+        b"0\t0\tconflict.rs",
+        b"4\t2\tconflict.rs",
+        b"-\t-\t:weird.bin",
+        b"",
+    ]
+    .join(&0u8);
+    let (items, stats) = crate::git::parse_raw_and_numstat_z(&raw);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].status, "R");
+    assert_eq!(items[0].path, "a_ren.txt");
+    assert_eq!(items[0].old_path.as_deref(), Some("a.txt"));
+    assert_eq!(items[1].status, "U", "conflict entry should preserve U status");
+    assert_eq!(items[1].path, "conflict.rs");
+    assert_eq!(items[2].status, "M");
+    assert_eq!(items[2].path, ":weird.bin");
+    assert_eq!(stats["a_ren.txt"].add, 1);
+    assert_eq!(stats["conflict.rs"].add, 4);
+    assert_eq!(stats["conflict.rs"].del, 2);
+    assert!(stats[":weird.bin"].binary);
+
+    let (repo, app_home) = init_sample_repo();
+    let root = repo.path();
+    let home = app_home.path();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn alpha(x: i32) -> i32 {\n    x + 42\n}\n",
+    )
+    .unwrap();
+
+    // Commit limit = 0 skips `git log` while keeping status lists populated
+    let st_zero = load_status(root, home, 0).unwrap();
+    assert!(st_zero.commits.is_empty());
+    assert_eq!(st_zero.all.len(), 1);
+    assert_eq!(st_zero.all[0].add, 1);
+    assert!(st_zero.all[0].del >= 1);
+
+    let folds = HashSet::new();
+    let d1 = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "src/lib.rs",
+        old_path: None,
+        commit_hash: None,
+        preset: "default",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+
+    if d1.engine == "omnidiff" {
+        let cache_file = crate::diff_engine::ast_cache_path(home, &d1.file_sig, "default");
+        assert!(cache_file.is_file(), "AST diff cache should be written on disk");
+    }
+
+    let d2 = compute_diff(&DiffParams {
+        cwd: root,
+        app_home: home,
+        scope: "all",
+        path: "src/lib.rs",
+        old_path: None,
+        commit_hash: None,
+        preset: "default",
+        context_lines: 3,
+        expanded_folds: &folds,
+    })
+    .unwrap();
+    assert_eq!(d1.file_sig, d2.file_sig);
+    assert_eq!(d1.chunks.len(), d2.chunks.len());
+
+    crate::actions::cleanup_scratch(home).unwrap();
+    assert!(!home.join("data/omnidiff/scratch").exists());
 }

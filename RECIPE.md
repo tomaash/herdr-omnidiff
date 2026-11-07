@@ -1,6 +1,6 @@
 # OmniDiff
 
-OmniDiff replaces Herdr's plain line-based `changes` panel with an AST-aware, content-aware Git diff and hunk acceptance workbench powered by `ivankovic/omnidiff` and a native Rust backend (`herdr-omnidiff`). It docks seamlessly in the right workspace panel (`460px` default, resizable `300px`–`1100px`) and opens on demand via `cmd-shift-g` as a `1180px`-wide (`86%` height) draggable Side-by-Side window over any layout.
+OmniDiff replaces Herdr's plain line-based `changes` panel with an AST-aware, content-aware Git diff and hunk acceptance workbench powered by `ivankovic/omnidiff` and a native Rust backend (`herdr-omnidiff`). It docks seamlessly in the right workspace panel (`460px` default, resizable `300px`–`1600px`) and opens on demand via `cmd-shift-g` as a wide (`94%` width × `90%` height) draggable Side-by-Side window over any layout, with sticky-gutter horizontal scrolling and soft line wrapping (`w`).
 
 ![OmniDiff](preview.png)
 
@@ -42,7 +42,7 @@ OmniDiff replaces Herdr's plain line-based `changes` panel with an AST-aware, co
 - **Native Rust engine (`herdr-omnidiff` installed at `~/.local/bin/herdr-omnidiff`):**
   - Runs `git` status/numstat/log queries in parallel (`std::thread::scope`), materializes index/commit blobs into scratch files preserving extensions for Tree-sitter grammar detection, executes `omnidiff --mode json` (`0.3.0+`) with a pure-Rust `similar` Patience fallback, converts UTF-8 byte-offset hunk ranges (`start_column`..`end_column`) into tab-expanded `TextSegment` arrays, builds zero-context patches piped via `stdin` to `git apply --cached --recount --unidiff-zero`, and manages `data/omnidiff/state.json` (review signatures + 25-entry Undo journal) and `data/omnidiff/media/` image previews.
 - **Mod (`mods/omnidiff/main.js` + `mods/omnidiff/mod.json`):**
-  - Focusable mod (`"focusable": true`, `"place": "tab"`) with a `window` overlay (`key: "omnidiff"`, `frame: "none"`, `width: 1040`, `height: 720`).
+  - Focusable mod (`"focusable": true`, `"place": "none"`) with a `window` overlay (`key: "omnidiff-wide"`, `frame: "none"`, `width: 0.94`, `height: 0.9`).
   - Uses `gpui-kit` (`View`, `div`, `svg`, `image`), `gpui-base` (`v_flex`, `h_flex`, `InputState`, `Input`, `Scrollbar`, `v_virtual_list`, `VirtualListScrollHandle`), and `herdr` (`spaces`, `panes`, `focused`, `exec`, `watchFolder`, `theme`, `settings`, `window`, `props`, `run`, `closeOverlay`, `notify`, `shared`, `setShared`, `nextCommand`, `appHome`, `home`).
   - Ensures `"changes"` is present in `shared("workspace.panels")` so `workspace-chrome`'s top-right **Changes** toggle button shows the docked panel.
 - **Layout (`layouts/main-omnidiff.json`):**

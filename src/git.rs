@@ -18,8 +18,6 @@ const READ_FLAGS: &[&str] = &[
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
-    "-c",
-    "diff.autoRefreshIndex=false",
 ];
 
 pub fn hex_sha256(bytes: &[u8]) -> String {
@@ -131,53 +129,57 @@ pub fn has_head(root: &Path) -> bool {
     git_read(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
 
-#[derive(Debug, Clone)]
-struct RawStatusItem {
-    status: String,
-    path: String,
-    old_path: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawStatusItem {
+    pub(crate) status: String,
+    pub(crate) path: String,
+    pub(crate) old_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct NumStat {
-    add: usize,
-    del: usize,
-    binary: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NumStat {
+    pub(crate) add: usize,
+    pub(crate) del: usize,
+    pub(crate) binary: bool,
 }
 
-fn parse_name_status_z(bytes: &[u8]) -> Vec<RawStatusItem> {
-    let mut fields = bytes
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned());
-    let mut items = Vec::new();
-    while let Some(tok) = fields.next() {
-        let code = tok.chars().next().unwrap_or('M');
-        let status = code.to_string();
-        let Some(first) = fields.next() else { break };
-        if matches!(code, 'R' | 'C') {
-            let Some(second) = fields.next() else { break };
-            items.push(RawStatusItem {
-                status,
-                path: second,
-                old_path: Some(first),
-            });
-        } else {
-            items.push(RawStatusItem {
-                status,
-                path: first,
-                old_path: None,
-            });
-        }
-    }
-    items
-}
+/// Parses combined `git diff --raw --numstat -M -z` output in a single pass,
+/// halving the number of `git diff` tree walks needed for status & commit views.
+pub(crate) fn parse_raw_and_numstat_z(bytes: &[u8]) -> (Vec<RawStatusItem>, HashMap<String, NumStat>) {
+    let mut items: Vec<RawStatusItem> = Vec::new();
+    let mut item_idx: HashMap<String, usize> = HashMap::new();
+    let mut stats: HashMap<String, NumStat> = HashMap::new();
+    let mut parts = bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
 
-fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, NumStat> {
-    let mut map = HashMap::new();
-    let mut parts_iter = bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
-    while let Some(entry) = parts_iter.next() {
+    while let Some(entry) = parts.next() {
         let text = String::from_utf8_lossy(entry);
+        if text.starts_with(':') && !text.contains('\t') {
+            let status_tok = text.split_whitespace().last().unwrap_or("M");
+            let code = status_tok.chars().next().unwrap_or('M');
+            let status = code.to_string();
+            let Some(first) = parts.next() else { break };
+            let first_str = String::from_utf8_lossy(first).into_owned();
+            let (path, old_path) = if matches!(code, 'R' | 'C') {
+                let Some(second) = parts.next() else { break };
+                (String::from_utf8_lossy(second).into_owned(), Some(first_str))
+            } else {
+                (first_str, None)
+            };
+            if let Some(&idx) = item_idx.get(&path) {
+                if status == "U" {
+                    items[idx].status = status;
+                }
+            } else {
+                item_idx.insert(path.clone(), items.len());
+                items.push(RawStatusItem {
+                    status,
+                    path,
+                    old_path,
+                });
+            }
+            continue;
+        }
+
         let mut cols = text.splitn(3, '\t');
         let (Some(a_str), Some(d_str), Some(rest)) = (cols.next(), cols.next(), cols.next())
         else {
@@ -188,20 +190,21 @@ fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, NumStat> {
         let del = d_str.parse::<usize>().unwrap_or(0);
         let path = if rest.is_empty() {
             // Rename/copy format in `-z`: `add\tdel\t\0old_path\0new_path\0`
-            let _old = parts_iter.next();
-            match parts_iter.next() {
+            let _old = parts.next();
+            match parts.next() {
                 Some(new_p) => String::from_utf8_lossy(new_p).into_owned(),
                 None => continue,
             }
         } else {
             rest.to_string()
         };
-        let prev = map.entry(path).or_insert_with(NumStat::default);
+        let prev = stats.entry(path).or_default();
         prev.add += add;
         prev.del += del;
         prev.binary |= binary;
     }
-    map
+
+    (items, stats)
 }
 
 fn parse_untracked_z(bytes: &[u8]) -> Vec<String> {
@@ -265,83 +268,65 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
     let root = repo_root(cwd)?;
     let head_exists = has_head(&root);
 
-    let (
-        branch_res,
-        unstaged_ns,
-        unstaged_num,
-        untracked_res,
-        staged_ns,
-        staged_num,
-        all_ns,
-        all_num,
-        commits_res,
-    ) = std::thread::scope(|s| {
-        let root_ref = &root;
-        let t_branch = s.spawn(move || {
-            git_read(root_ref, &["branch", "--show-current"])
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-        let t_unstaged_ns =
-            s.spawn(move || git_read(root_ref, &["diff", "--name-status", "-M", "-z"]));
-        let t_unstaged_num =
-            s.spawn(move || git_read(root_ref, &["diff", "--numstat", "-M", "-z"]));
-        let t_untracked = s.spawn(move || {
-            git_read(
-                root_ref,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-            )
-        });
-        let t_staged_ns =
-            s.spawn(move || git_read(root_ref, &["diff", "--cached", "--name-status", "-M", "-z"]));
-        let t_staged_num =
-            s.spawn(move || git_read(root_ref, &["diff", "--cached", "--numstat", "-M", "-z"]));
-        let t_all_ns = s.spawn(move || {
-            if head_exists {
-                git_read(root_ref, &["diff", "HEAD", "--name-status", "-M", "-z"])
-            } else {
-                Ok(Vec::new())
-            }
-        });
-        let t_all_num = s.spawn(move || {
-            if head_exists {
-                git_read(root_ref, &["diff", "HEAD", "--numstat", "-M", "-z"])
-            } else {
-                Ok(Vec::new())
-            }
-        });
-        let t_commits = s.spawn(move || {
-            if head_exists && commit_limit > 0 {
-                let lim = commit_limit.to_string();
+    let (branch_res, unstaged_res, untracked_res, staged_res, all_res, commits_res) =
+        std::thread::scope(|s| {
+            let root_ref = &root;
+            let t_branch = s.spawn(move || {
+                git_read(root_ref, &["branch", "--show-current"])
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let t_unstaged =
+                s.spawn(move || git_read(root_ref, &["diff", "--raw", "--numstat", "-M", "-z"]));
+            let t_untracked = s.spawn(move || {
                 git_read(
                     root_ref,
-                    &["log", "-z", "-n", &lim, "--date=short", LOG_FORMAT],
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
                 )
-                .ok()
-            } else {
-                None
-            }
+            });
+            let t_staged = s.spawn(move || {
+                git_read(
+                    root_ref,
+                    &["diff", "--cached", "--raw", "--numstat", "-M", "-z"],
+                )
+            });
+            let t_all = s.spawn(move || {
+                if head_exists {
+                    git_read(
+                        root_ref,
+                        &["diff", "HEAD", "--raw", "--numstat", "-M", "-z"],
+                    )
+                } else {
+                    Ok(Vec::new())
+                }
+            });
+            let t_commits = s.spawn(move || {
+                if head_exists && commit_limit > 0 {
+                    let lim = commit_limit.to_string();
+                    git_read(
+                        root_ref,
+                        &["log", "-z", "-n", &lim, "--date=short", LOG_FORMAT],
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            });
+
+            (
+                t_branch.join().unwrap(),
+                t_unstaged.join().unwrap(),
+                t_untracked.join().unwrap(),
+                t_staged.join().unwrap(),
+                t_all.join().unwrap(),
+                t_commits.join().unwrap(),
+            )
         });
 
-        (
-            t_branch.join().unwrap(),
-            t_unstaged_ns.join().unwrap(),
-            t_unstaged_num.join().unwrap(),
-            t_untracked.join().unwrap(),
-            t_staged_ns.join().unwrap(),
-            t_staged_num.join().unwrap(),
-            t_all_ns.join().unwrap(),
-            t_all_num.join().unwrap(),
-            t_commits.join().unwrap(),
-        )
-    });
-
-    let unstaged_raw = parse_name_status_z(&unstaged_ns?);
-    let unstaged_stats = parse_numstat_z(&unstaged_num?);
+    let (unstaged_raw, unstaged_stats) = parse_raw_and_numstat_z(&unstaged_res?);
     let untracked_paths = parse_untracked_z(&untracked_res?);
-    let staged_raw = parse_name_status_z(&staged_ns?);
-    let staged_stats = parse_numstat_z(&staged_num?);
+    let (staged_raw, staged_stats) = parse_raw_and_numstat_z(&staged_res?);
 
     let staged_set: HashSet<String> = staged_raw.iter().map(|i| i.path.clone()).collect();
     let mut unstaged_set: HashSet<String> = unstaged_raw.iter().map(|i| i.path.clone()).collect();
@@ -351,17 +336,39 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
 
     let reviewed_map = load_reviewed_map(app_home);
     let root_str = root.to_string_lossy().into_owned();
-    let is_path_reviewed = |path: &str| -> bool {
-        let key = make_file_review_key(&root_str, path);
-        let Some(saved_hash) = reviewed_map.files.get(&key) else {
-            return false;
-        };
-        let full = root.join(path);
-        match fs::read(&full) {
-            Ok(bytes) => &short_sha256(&bytes) == saved_hash,
-            Err(_) => saved_hash == "DELETED",
+    let mut reviewed_cache: HashMap<String, bool> = HashMap::new();
+    let mut is_path_reviewed = |path: &str| -> bool {
+        if let Some(&cached) = reviewed_cache.get(path) {
+            return cached;
         }
+        let key = make_file_review_key(&root_str, path);
+        let res = match reviewed_map.files.get(&key) {
+            None => false,
+            Some(saved_hash) => {
+                let full = root.join(path);
+                match fs::read(&full) {
+                    Ok(bytes) => &short_sha256(&bytes) == saved_hash,
+                    Err(_) => saved_hash == "DELETED",
+                }
+            }
+        };
+        reviewed_cache.insert(path.to_string(), res);
+        res
     };
+
+    let untracked_limited: Vec<(&String, NumStat)> = untracked_paths
+        .iter()
+        .take(1000)
+        .enumerate()
+        .map(|(idx, path)| {
+            let st = if idx < 150 {
+                untracked_stat(&root, path)
+            } else {
+                NumStat::default()
+            };
+            (path, st)
+        })
+        .collect();
 
     // Unstaged list: modified/deleted in working tree + untracked
     let mut unstaged = Vec::new();
@@ -382,12 +389,7 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
             reviewed,
         });
     }
-    for (idx, path) in untracked_paths.iter().take(1000).enumerate() {
-        let st = if idx < 150 {
-            untracked_stat(&root, path)
-        } else {
-            NumStat::default()
-        };
+    for &(path, st) in &untracked_limited {
         unstaged.push(FileEntry {
             path: path.clone(),
             old_path: None,
@@ -425,8 +427,7 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
     // All uncommitted (Working Tree vs HEAD)
     let mut all = Vec::new();
     if head_exists {
-        let all_raw = parse_name_status_z(&all_ns?);
-        let all_stats = parse_numstat_z(&all_num?);
+        let (all_raw, all_stats) = parse_raw_and_numstat_z(&all_res?);
         for item in all_raw.into_iter().take(1000) {
             let st = all_stats.get(&item.path).copied().unwrap_or_default();
             let sp = staged_set.contains(&item.path);
@@ -445,12 +446,7 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
                 reviewed,
             });
         }
-        for (idx, path) in untracked_paths.iter().take(1000).enumerate() {
-            let st = if idx < 150 {
-                untracked_stat(&root, path)
-            } else {
-                NumStat::default()
-            };
+        for &(path, st) in &untracked_limited {
             all.push(FileEntry {
                 path: path.clone(),
                 old_path: None,
@@ -511,10 +507,11 @@ pub fn commit_base(root: &Path, hash: &str) -> Result<String> {
 pub fn load_commit_files(cwd: &Path, hash: &str) -> Result<CommitFilesResponse> {
     let root = repo_root(cwd)?;
     let base = commit_base(&root, hash)?;
-    let ns = git_read(root.as_path(), &["diff", "--name-status", "-M", "-z", &base, hash])?;
-    let num = git_read(root.as_path(), &["diff", "--numstat", "-M", "-z", &base, hash])?;
-    let raw = parse_name_status_z(&ns);
-    let stats = parse_numstat_z(&num);
+    let raw_num = git_read(
+        root.as_path(),
+        &["diff", "--raw", "--numstat", "-M", "-z", &base, hash],
+    )?;
+    let (raw, stats) = parse_raw_and_numstat_z(&raw_num);
     let files = raw
         .into_iter()
         .map(|item| {
@@ -556,6 +553,8 @@ pub struct MaterializedPair {
     pub after_path: PathBuf,
     pub before_bytes: Vec<u8>,
     pub after_bytes: Vec<u8>,
+    pub index_bytes: Option<Vec<u8>>,
+    pub wt_exists: bool,
     pub worktree_sha256: Option<String>,
     pub picture_media: Option<PictureMedia>,
 }
@@ -638,6 +637,7 @@ pub fn materialize_pair(
     let scratch_dir = app_home.join("data").join("omnidiff").join(scratch_ns);
     let prev_path = old_path.unwrap_or(path);
     let wt_full = root.join(path);
+    let wt_exists = fs::symlink_metadata(&wt_full).is_ok();
     let wt_bytes = if wt_full.is_file() {
         Some(fs::read(&wt_full)?)
     } else {
@@ -645,11 +645,12 @@ pub fn materialize_pair(
     };
     let worktree_sha256 = wt_bytes.as_deref().map(hex_sha256);
 
-    let (before_bytes, after_bytes, use_live_after) = match scope {
+    let (before_bytes, after_bytes, index_bytes, use_live_after) = match scope {
         "unstaged" => {
-            let b = git_blob(root, "", prev_path).unwrap_or_default();
+            let idx = git_blob(root, "", prev_path);
+            let b = idx.clone().unwrap_or_default();
             let a = wt_bytes.clone().unwrap_or_default();
-            (b, a, wt_bytes.is_some())
+            (b, a, idx, wt_bytes.is_some())
         }
         "staged" => {
             let b = if has_head(root) {
@@ -657,8 +658,9 @@ pub fn materialize_pair(
             } else {
                 Vec::new()
             };
-            let a = git_blob(root, "", path).unwrap_or_default();
-            (b, a, false)
+            let idx = git_blob(root, "", path);
+            let a = idx.clone().unwrap_or_default();
+            (b, a, idx, false)
         }
         "commit" => {
             let hash = commit_hash.context("commit scope requires --commit <sha>")?;
@@ -669,7 +671,7 @@ pub fn materialize_pair(
                 git_blob(root, &base, prev_path).unwrap_or_default()
             };
             let a = git_blob(root, hash, path).unwrap_or_default();
-            (b, a, false)
+            (b, a, None, false)
         }
         _ => {
             // "all": Working Tree vs HEAD
@@ -678,8 +680,9 @@ pub fn materialize_pair(
             } else {
                 Vec::new()
             };
+            let idx = git_blob(root, "", path);
             let a = wt_bytes.clone().unwrap_or_default();
-            (b, a, wt_bytes.is_some())
+            (b, a, idx, wt_bytes.is_some())
         }
     };
 
@@ -697,6 +700,8 @@ pub fn materialize_pair(
         after_path,
         before_bytes,
         after_bytes,
+        index_bytes,
+        wt_exists,
         worktree_sha256,
         picture_media,
     })

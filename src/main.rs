@@ -23,6 +23,8 @@ struct Args {
     switches: HashSet<String>,
 }
 
+const SWITCH_FLAGS: &[&str] = &["skip-herdr-cli", "stage-all"];
+
 impl Args {
     fn parse(raw: Vec<String>) -> Self {
         let mut positional = Vec::new();
@@ -34,7 +36,16 @@ impl Args {
             if let Some(name) = arg.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
                     flags.insert(k.to_string(), v.to_string());
-                } else if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                } else if SWITCH_FLAGS.contains(&name) {
+                    if i + 1 < raw.len()
+                        && matches!(raw[i + 1].as_str(), "true" | "false" | "1" | "0")
+                    {
+                        flags.insert(name.to_string(), raw[i + 1].clone());
+                        i += 1;
+                    } else {
+                        switches.insert(name.to_string());
+                    }
+                } else if i + 1 < raw.len() {
                     flags.insert(name.to_string(), raw[i + 1].clone());
                     i += 1;
                 } else {
@@ -167,7 +178,8 @@ fn run() -> Result<()> {
         }
         "stage-file" => {
             let path = args.str_req("path")?;
-            actions::stage_file(&cwd, path)?;
+            let old_path = args.str_opt("old-path");
+            actions::stage_file(&cwd, path, old_path)?;
             println!("{}", json!({ "ok": true }));
         }
         "stage-all" => {
@@ -177,7 +189,8 @@ fn run() -> Result<()> {
         }
         "unstage-file" => {
             let path = args.str_req("path")?;
-            actions::unstage_file(&cwd, path)?;
+            let old_path = args.str_opt("old-path");
+            actions::unstage_file(&cwd, path, old_path)?;
             println!("{}", json!({ "ok": true }));
         }
         "unstage-all" => {
@@ -198,15 +211,17 @@ fn run() -> Result<()> {
         "stage-chunk" => {
             let scope = args.str_opt("scope").unwrap_or("unstaged");
             let path = args.str_req("path")?;
+            let old_path = args.str_opt("old-path");
             let b_start = args.usize_req("b-start")?;
             let b_end = args.usize_req("b-end")?;
             let a_start = args.usize_req("a-start")?;
             let a_end = args.usize_req("a-end")?;
             let sig = args.str_opt("sig");
-            actions::stage_chunk(&cwd, scope, path, b_start, b_end, a_start, a_end, sig)?;
+            actions::stage_chunk(&cwd, scope, path, old_path, b_start, b_end, a_start, a_end, sig)?;
             println!("{}", json!({ "ok": true }));
         }
         "unstage-chunk" => {
+            let scope = args.str_opt("scope").unwrap_or("staged");
             let path = args.str_req("path")?;
             let old_path = args.str_opt("old-path");
             let b_start = args.usize_req("b-start")?;
@@ -214,7 +229,7 @@ fn run() -> Result<()> {
             let a_start = args.usize_req("a-start")?;
             let a_end = args.usize_req("a-end")?;
             let sig = args.str_opt("sig");
-            actions::unstage_chunk(&cwd, path, old_path, b_start, b_end, a_start, a_end, sig)?;
+            actions::unstage_chunk(&cwd, scope, path, old_path, b_start, b_end, a_start, a_end, sig)?;
             println!("{}", json!({ "ok": true }));
         }
         "revert-chunk" => {

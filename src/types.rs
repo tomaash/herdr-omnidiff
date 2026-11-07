@@ -172,6 +172,7 @@ pub struct ChunkInfo {
     pub a_start: usize,
     pub a_end: usize,
     pub patchable: bool,
+    pub staged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub breadcrumb: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -212,6 +213,8 @@ pub struct UnifiedRow {
     pub move_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_chunk: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +257,8 @@ pub struct SplitRow {
     pub move_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_chunk: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

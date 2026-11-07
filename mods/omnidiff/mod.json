@@ -5,8 +5,8 @@
   "overlay": {
     "kind": "window",
     "frame": "none",
-    "width": 1180,
-    "height": 0.86,
-    "key": "omnidiff"
+    "width": 0.94,
+    "height": 0.9,
+    "key": "omnidiff-wide"
   }
 }

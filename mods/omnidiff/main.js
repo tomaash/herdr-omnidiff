@@ -1,6 +1,19 @@
 // OmniDiff for Herdr — Thin GPUI presenter backed by the native Rust `herdr-omnidiff` engine.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import {
+  v_flex,
+  h_flex,
+  InputState,
+  Input,
+  Scrollbar,
+  SliderState,
+  Slider,
+  SliderTrack,
+  SliderIndicator,
+  SliderThumb,
+  v_virtual_list,
+  VirtualListScrollHandle,
+} from "gpui-base";
 import {
   spaces,
   panes,
@@ -24,6 +37,9 @@ import {
 const BIN = "@HERDR_OMNIDIFF_BIN@";
 const ICONS = "mods/omnidiff/icons";
 const ROW_H = 22;
+const CHAR_PX = 7.5;
+const WRAP_CHAR_PX = 7.15;
+const WRAP_STORAGE_KEY = "omnidiff.wrapLines";
 
 const SUMMARY_LABELS = {
   no_changes: "Identical",
@@ -62,16 +78,366 @@ function withAlpha(hex, alpha) {
   return `${hex.slice(0, 7)}${alpha}`;
 }
 
+const NOISE_DIR_RE =
+  /(?:^|\/)(?:target|node_modules|\.build|DerivedData|\.DerivedData|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.next|\.turbo|\.gradle)(?:\/|$)/;
+
+function buildPalette(t) {
+  return {
+    segI: withAlpha(t.ansi2, "3a"),
+    segD: withAlpha(t.ansi1, "3a"),
+    segU: withAlpha(t.ansi3, "40"),
+    segM: withAlpha(t.ansi4, "28"),
+    rowI: withAlpha(t.ansi2, "14"),
+    rowD: withAlpha(t.ansi1, "14"),
+    rowU: withAlpha(t.ansi3, "12"),
+    rowM: withAlpha(t.ansi4, "12"),
+    emptySplit: withAlpha(t.chrome, "88"),
+    stagedBg: withAlpha(t.ansi2, "28"),
+    reviewedBg: withAlpha(t.ansi6, "28"),
+    summaryBg: withAlpha(t.ansi4, "24"),
+    fallbackBg: withAlpha(t.ansi3, "24"),
+  };
+}
+
+function sameFileEntry(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.status === b.status &&
+    a.add === b.add &&
+    a.del === b.del &&
+    a.binary === b.binary &&
+    a.staged_part === b.staged_part &&
+    a.unstaged_part === b.unstaged_part &&
+    (a.old_path ?? null) === (b.old_path ?? null)
+  );
+}
+
+export function classifyWatchPaths(
+  root,
+  changedPaths,
+  inSuppressWindow = false,
+  suppressedPath = null
+) {
+  const rootClean = String(root || "").replace(/\/+$/, "");
+  const paths = new Set();
+  if (!Array.isArray(changedPaths) || changedPaths.length === 0) {
+    return {
+      relevant: !inSuppressWindow,
+      wildcard: true,
+      touchesGit: false,
+      paths,
+    };
+  }
+
+  let wildcard = false;
+  let touchesGit = false;
+  let anyWorktree = false;
+
+  for (const raw of changedPaths) {
+    const p = String(raw || "").replace(/\/+$/, "");
+    if (!p || p === rootClean) {
+      wildcard = true;
+      continue;
+    }
+    const rel = p.startsWith(`${rootClean}/`) ? p.slice(rootClean.length + 1) : p;
+    if (
+      /(?:^|\/)\.DS_Store$/.test(rel) ||
+      rel.endsWith(".omnidiff-tmp") ||
+      rel.endsWith(".swp") ||
+      rel.endsWith("~")
+    ) {
+      continue;
+    }
+    if (rel === ".git") {
+      touchesGit = true;
+      continue;
+    }
+    if (rel.startsWith(".git/")) {
+      if (rel.endsWith(".lock")) continue;
+      if (
+        rel === ".git/index" ||
+        rel === ".git/HEAD" ||
+        rel === ".git/packed-refs" ||
+        rel === ".git/MERGE_HEAD" ||
+        rel === ".git/REBASE_HEAD" ||
+        rel === ".git/CHERRY_PICK_HEAD" ||
+        rel.startsWith(".git/refs/")
+      ) {
+        touchesGit = true;
+      }
+      continue;
+    }
+    if (NOISE_DIR_RE.test(rel)) continue;
+    if (inSuppressWindow && suppressedPath && rel === suppressedPath) continue;
+    paths.add(rel);
+    anyWorktree = true;
+  }
+
+  if (inSuppressWindow && !wildcard && !anyWorktree) {
+    return { relevant: false, wildcard: false, touchesGit, paths };
+  }
+
+  return {
+    relevant: wildcard || touchesGit || anyWorktree,
+    wildcard,
+    touchesGit,
+    paths,
+  };
+}
+
+export function pickNextPathAfterMutation(
+  list,
+  prevList,
+  prevSelected,
+  prevIdx,
+  advanceFromStage
+) {
+  if (!list.length) return null;
+  if (!prevSelected) {
+    return (list.find((f) => f.unstaged_part) ?? list[0]).path;
+  }
+
+  const stillEntry = list.find((f) => f.path === prevSelected) ?? null;
+
+  if (advanceFromStage) {
+    if (stillEntry) {
+      // In "all" scope, staged files remain in `list`; advance to next unstaged file
+      const curIdx = list.findIndex((f) => f.path === prevSelected);
+      for (let off = 1; off < list.length; off++) {
+        const cand = list[(curIdx + off) % list.length];
+        if (cand.unstaged_part) return cand.path;
+      }
+      if (curIdx >= 0 && curIdx + 1 < list.length) {
+        return list[curIdx + 1].path;
+      }
+      return prevSelected;
+    }
+
+    // In "unstaged" scope, staged file left `list`; advance to next surviving neighbor
+    if (prevIdx >= 0 && prevList.length > 0) {
+      for (let off = 1; off < prevList.length; off++) {
+        const candPath = prevList[(prevIdx + off) % prevList.length];
+        const match = list.find((f) => f.path === candPath);
+        if (match && match.unstaged_part) return match.path;
+      }
+      for (let off = 1; off < prevList.length; off++) {
+        const candPath = prevList[(prevIdx + off) % prevList.length];
+        if (list.some((f) => f.path === candPath)) return candPath;
+      }
+    }
+    const clamped = Math.min(Math.max(0, prevIdx), list.length - 1);
+    return list[clamped].path;
+  }
+
+  if (!stillEntry) {
+    if (prevIdx >= 0 && prevList.length > 0) {
+      for (let off = 1; off < prevList.length; off++) {
+        const candPath = prevList[(prevIdx + off) % prevList.length];
+        if (list.some((f) => f.path === candPath)) return candPath;
+      }
+    }
+    const clamped = Math.min(Math.max(0, prevIdx), list.length - 1);
+    return list[clamped].path;
+  }
+
+  return prevSelected;
+}
+
+const WRAP_BREAK_CHARS = new Set([" ", "\t", ",", ";", "/", "(", "[", "{", "|", "&"]);
+
+export function wrapSegments(segs, maxCols) {
+  const limit = Math.max(16, Math.floor(maxCols || 80));
+  if (!Array.isArray(segs) || segs.length === 0) {
+    return [[{ t: " " }]];
+  }
+
+  let quickLen = 0;
+  for (let i = 0; i < segs.length; i++) {
+    quickLen += (segs[i].t || "").length;
+  }
+  if (quickLen <= limit) {
+    return [segs];
+  }
+
+  const chars = [];
+  const ops = [];
+  for (let i = 0; i < segs.length; i++) {
+    const op = segs[i].op;
+    const text = segs[i].t || "";
+    for (const ch of text) {
+      chars.push(ch);
+      ops.push(op);
+    }
+  }
+  if (chars.length <= limit) {
+    return [segs];
+  }
+
+  const lines = [];
+  const minBreakOffset = Math.max(10, Math.floor(limit * 0.58));
+  let pos = 0;
+  while (pos < chars.length) {
+    let end = Math.min(chars.length, pos + limit);
+    if (end < chars.length) {
+      for (let brk = end; brk >= pos + minBreakOffset; brk--) {
+        if (WRAP_BREAK_CHARS.has(chars[brk - 1])) {
+          end = brk;
+          break;
+        }
+      }
+    }
+
+    const lineSegs = [];
+    let curOp = ops[pos];
+    let curText = chars[pos];
+    for (let k = pos + 1; k < end; k++) {
+      if (ops[k] === curOp) {
+        curText += chars[k];
+      } else {
+        lineSegs.push(curOp ? { t: curText, op: curOp } : { t: curText });
+        curOp = ops[k];
+        curText = chars[k];
+      }
+    }
+    lineSegs.push(curOp ? { t: curText, op: curOp } : { t: curText });
+    lines.push(lineSegs);
+    pos = end;
+  }
+
+  return lines;
+}
+
+export function buildWrappedUnifiedRows(rows, maxCols) {
+  const out = [];
+  const chunkRows = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "chunk") {
+      if (row.chunk_idx != null) chunkRows[row.chunk_idx] = out.length;
+      out.push(row);
+      continue;
+    }
+    if (row.kind === "elide") {
+      out.push(row);
+      continue;
+    }
+    const wrapped = wrapSegments(row.segs ?? [], maxCols);
+    if (wrapped.length === 1) {
+      out.push(row);
+      continue;
+    }
+    out.push({
+      ...row,
+      segs: wrapped[0],
+    });
+    for (let part = 1; part < wrapped.length; part++) {
+      out.push({
+        key: `${row.key}:w${part}`,
+        kind: "line",
+        chunk_idx: row.chunk_idx,
+        old_no: null,
+        new_no: null,
+        marker: "↪",
+        continuation: true,
+        row_bg: row.row_bg,
+        segs: wrapped[part],
+      });
+    }
+  }
+  return { rows: out, chunkRows };
+}
+
+export function buildWrappedSplitRows(rows, maxCols) {
+  const out = [];
+  const chunkRows = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "chunk") {
+      if (row.chunk_idx != null) chunkRows[row.chunk_idx] = out.length;
+      out.push(row);
+      continue;
+    }
+    if (row.kind === "elide") {
+      out.push(row);
+      continue;
+    }
+    const leftLines = row.left ? wrapSegments(row.left.segs ?? [], maxCols) : null;
+    const rightLines = row.right ? wrapSegments(row.right.segs ?? [], maxCols) : null;
+    const numParts = Math.max(leftLines?.length ?? 1, rightLines?.length ?? 1);
+    if (numParts === 1) {
+      out.push(row);
+      continue;
+    }
+    for (let part = 0; part < numParts; part++) {
+      const left = !row.left
+        ? null
+        : part < leftLines.length
+          ? {
+              line_no: part === 0 ? row.left.line_no : null,
+              marker: part === 0 ? row.left.marker : "↪",
+              continuation: part > 0,
+              row_bg: row.left.row_bg,
+              segs: leftLines[part],
+            }
+          : {
+              pad: true,
+              row_bg: row.left.row_bg,
+            };
+      const right = !row.right
+        ? null
+        : part < rightLines.length
+          ? {
+              line_no: part === 0 ? row.right.line_no : null,
+              marker: part === 0 ? row.right.marker : "↪",
+              continuation: part > 0,
+              row_bg: row.right.row_bg,
+              segs: rightLines[part],
+            }
+          : {
+              pad: true,
+              row_bg: row.right.row_bg,
+            };
+      out.push({
+        key: part === 0 ? row.key : `${row.key}:w${part}`,
+        kind: "pair",
+        chunk_idx: row.chunk_idx,
+        left,
+        right,
+      });
+    }
+  }
+  return { rows: out, chunkRows };
+}
+
 export default class OmniDiffMod extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.diffScroll = VirtualListScrollHandle.new();
 
-    this.size = { width: props()?.overlay ? 1040 : 460, height: 700 };
+    this.size = { width: props()?.overlay ? 1800 : 460, height: 860 };
     this.sidebarCollapsed = false;
     this.scope = "all"; // "all" | "unstaged" | "staged" | "commits"
     this.viewPref = "auto"; // "auto" | "unified" | "split"
     this.preset = "default"; // "default" | "minimal" | "full"
+    this.wrapLines = false;
+    try {
+      this.wrapLines = localStorage.getItem(WRAP_STORAGE_KEY) === "1";
+    } catch {}
+    this.scrollX = 0;
+    this.syncingHSlider = false;
+    this.wrapCache = null;
+
+    this.hScrollSlider = SliderState.new({ min: 0, max: 1000, step: 1, value: 0 });
+    this.hScrollSlider.on("change", (val, cx) => {
+      if (this.syncingHSlider) return;
+      const num = Array.isArray(val) ? val[0] : Number(val) || 0;
+      const { maxScrollX } = this.diffLayoutMetrics();
+      const next = maxScrollX > 0 ? Math.round((num / 1000) * maxScrollX) : 0;
+      if (next !== this.scrollX) {
+        this.scrollX = next;
+        cx.notify();
+      }
+    });
 
     this.contextKey = "";
     this.status = null;
@@ -90,6 +456,15 @@ export default class OmniDiffMod extends View {
     this.banner = null;
     this.watchedRoot = null;
     this.reqSeq = 0;
+    this.mutationSeq = 0;
+    this.pendingOps = 0;
+    this.opTail = Promise.resolve();
+    this.needsStatusSync = false;
+    this.needsFullReconcile = false;
+    this.suppressWatchUntil = 0;
+    this.suppressedPath = null;
+    this.pendingWatch = null;
+    this.watchDebounceTask = null;
 
     this.commitInput = InputState.new({ placeholder: "Commit message…" });
     this.commitMessage = "";
@@ -122,7 +497,9 @@ export default class OmniDiffMod extends View {
       this.listenCommands(cx);
       this.refreshStatus(cx);
       cx.timer.every(10000, (cx) => {
-        if (!this.busy && !this.loadingStatus) this.refreshStatus(cx, true);
+        if (!this.busy && this.pendingOps === 0 && !this.loadingStatus) {
+          this.refreshStatus(cx, true, { timerPoll: true });
+        }
       });
     } else {
       this.binPromise = Promise.resolve(null);
@@ -180,6 +557,8 @@ export default class OmniDiffMod extends View {
           this.stepChunk(-1, cx);
         } else if (cmd === "toggle_view") {
           this.cycleViewMode(cx);
+        } else if (cmd === "toggle_wrap") {
+          this.toggleWrapLines(cx);
         } else if (cmd === "close") {
           const oid = props()?.overlay;
           if (oid) closeOverlay(oid);
@@ -189,16 +568,53 @@ export default class OmniDiffMod extends View {
     });
   }
 
+  scheduleDebouncedWatch(root, cx, delayMs = 120) {
+    if (this.watchDebounceTask) {
+      this.watchDebounceTask.cancel();
+      this.watchDebounceTask = null;
+    }
+    this.watchDebounceTask = cx.timer.after(delayMs, (timerCx) => {
+      this.watchDebounceTask = null;
+      if (this.watchedRoot !== root || !this.pendingWatch) return;
+      if (this.busy || this.pendingOps > 0) {
+        this.scheduleDebouncedWatch(root, timerCx, 180);
+        return;
+      }
+      const hint = this.pendingWatch;
+      this.pendingWatch = null;
+      this.refreshStatus(timerCx, true, hint);
+    });
+  }
+
   watchRepo(root, on, cx) {
     if (on || !root || this.watchedRoot === root) return;
     this.watchedRoot = root;
     cx.spawn(async (cx) => {
       try {
         while (this.watchedRoot === root) {
-          await watchFolder(root);
-          if (this.watchedRoot === root && !this.busy) {
-            this.refreshStatus(cx, true);
+          const changedPaths = await watchFolder(root);
+          if (this.watchedRoot !== root) break;
+          const inSuppress = Date.now() < this.suppressWatchUntil;
+          const info = classifyWatchPaths(
+            root,
+            changedPaths,
+            inSuppress,
+            this.suppressedPath
+          );
+          if (!info.relevant) continue;
+
+          if (!this.pendingWatch) {
+            this.pendingWatch = {
+              wildcard: info.wildcard,
+              touchesGit: info.touchesGit,
+              paths: new Set(info.paths),
+            };
+          } else {
+            this.pendingWatch.wildcard ||= info.wildcard;
+            this.pendingWatch.touchesGit ||= info.touchesGit;
+            for (const p of info.paths) this.pendingWatch.paths.add(p);
           }
+          this.scheduleDebouncedWatch(root, cx, 120);
         }
       } catch {
         this.watchedRoot = null;
@@ -214,16 +630,244 @@ export default class OmniDiffMod extends View {
     return this.status.all ?? [];
   }
 
+  isWide() {
+    return this.size.width >= 760;
+  }
+
+  sidebarWidth() {
+    if (!this.isWide() || this.sidebarCollapsed) return 0;
+    return this.size.width >= 980 ? 276 : 258;
+  }
+
+  diffPaneWidth() {
+    return Math.max(240, this.size.width - this.sidebarWidth());
+  }
+
   effectiveViewMode() {
     if (this.viewPref === "split" || this.viewPref === "unified") return this.viewPref;
-    return this.size.width >= 720 ? "split" : "unified";
+    return this.diffPaneWidth() >= 920 ? "split" : "unified";
   }
 
-  isWide() {
-    return this.size.width >= 720;
+  codeFont() {
+    return settings().font || settings().font_family || "JetBrains Mono";
   }
 
-  refreshStatus(cx, quiet = false) {
+  diffLayoutMetrics() {
+    const d = this.diff;
+    const mode = this.effectiveViewMode();
+    const paneW = this.diffPaneWidth();
+    const gutterW = paneW < 440 ? 34 : 42;
+
+    if (!d || d.binary) {
+      return {
+        mode,
+        paneW,
+        gutterW,
+        codeViewportW: Math.max(100, paneW - 96),
+        codeContentW: Math.max(100, paneW - 96),
+        maxScrollX: 0,
+        wrapCols: 80,
+      };
+    }
+
+    if (mode === "split") {
+      const colW = Math.floor(Math.max(220, paneW - 3) / 2);
+      const stickyW = gutterW + 15;
+      const codeViewportW = Math.max(80, colW - stickyW);
+      const maxChars = d.max_split_chars ?? 40;
+      const codeContentW = Math.max(codeViewportW, Math.ceil(maxChars * CHAR_PX) + 44);
+      const maxScrollX = this.wrapLines ? 0 : Math.max(0, codeContentW - codeViewportW);
+      const wrapCols = Math.max(18, Math.floor((codeViewportW - 18) / WRAP_CHAR_PX));
+      return { mode, paneW, gutterW, codeViewportW, codeContentW, maxScrollX, wrapCols };
+    }
+
+    const stickyW = gutterW * 2 + 17;
+    const codeViewportW = Math.max(100, paneW - stickyW);
+    const maxChars = d.max_unified_chars ?? 60;
+    const codeContentW = Math.max(codeViewportW, Math.ceil(maxChars * CHAR_PX) + 44);
+    const maxScrollX = this.wrapLines ? 0 : Math.max(0, codeContentW - codeViewportW);
+    const wrapCols = Math.max(22, Math.floor((codeViewportW - 18) / WRAP_CHAR_PX));
+    return { mode, paneW, gutterW, codeViewportW, codeContentW, maxScrollX, wrapCols };
+  }
+
+  resolvedRowsAndChunkMap(metrics = null) {
+    const d = this.diff;
+    const m = metrics ?? this.diffLayoutMetrics();
+    if (!d || d.binary) return { rows: [], chunkRows: null };
+
+    const rawRows = m.mode === "split" ? d.split_rows ?? [] : d.unified_rows ?? [];
+    if (!this.wrapLines) {
+      return { rows: rawRows, chunkRows: null };
+    }
+
+    const cached = this.wrapCache;
+    if (
+      cached &&
+      cached.diff === d &&
+      cached.mode === m.mode &&
+      cached.wrapCols === m.wrapCols
+    ) {
+      return cached;
+    }
+
+    const built =
+      m.mode === "split"
+        ? buildWrappedSplitRows(rawRows, m.wrapCols)
+        : buildWrappedUnifiedRows(rawRows, m.wrapCols);
+    this.wrapCache = {
+      diff: d,
+      mode: m.mode,
+      wrapCols: m.wrapCols,
+      rows: built.rows,
+      chunkRows: built.chunkRows,
+    };
+    return this.wrapCache;
+  }
+
+  visualRowForChunk(idx) {
+    const chunks = this.diff?.chunks ?? [];
+    const c = chunks[idx];
+    if (!c) return 0;
+    const m = this.diffLayoutMetrics();
+    if (this.wrapLines) {
+      const { chunkRows } = this.resolvedRowsAndChunkMap(m);
+      if (chunkRows && chunkRows[idx] != null) return chunkRows[idx];
+    }
+    return m.mode === "split" ? c.split_row : c.unified_row;
+  }
+
+  resetScrollX() {
+    this.scrollX = 0;
+    if (this.hScrollSlider) {
+      this.syncingHSlider = true;
+      this.hScrollSlider.set_value(0);
+      this.syncingHSlider = false;
+    }
+  }
+
+  setScrollX(nextPx, maxScrollX, cx) {
+    const clamped = maxScrollX > 0 ? Math.max(0, Math.min(Math.round(nextPx), maxScrollX)) : 0;
+    if (clamped === this.scrollX) return false;
+    this.scrollX = clamped;
+    if (this.hScrollSlider) {
+      const sliderVal = maxScrollX > 0 ? Math.round((clamped / maxScrollX) * 1000) : 0;
+      this.syncingHSlider = true;
+      this.hScrollSlider.set_value(sliderVal);
+      this.syncingHSlider = false;
+    }
+    cx.notify();
+    return true;
+  }
+
+  nudgeScrollX(deltaPx, cx) {
+    if (this.wrapLines) return;
+    const { maxScrollX } = this.diffLayoutMetrics();
+    if (maxScrollX <= 0) return;
+    const cur = Math.min(this.scrollX, maxScrollX);
+    this.setScrollX(cur + deltaPx, maxScrollX, cx);
+  }
+
+  toggleWrapLines(cx) {
+    this.wrapLines = !this.wrapLines;
+    try {
+      localStorage.setItem(WRAP_STORAGE_KEY, this.wrapLines ? "1" : "0");
+    } catch {}
+    this.resetScrollX();
+    if (this.diff?.chunks?.length) {
+      const row = this.visualRowForChunk(this.activeChunk);
+      this.diffScroll.scroll_to_item(Math.max(0, row - 1), "top");
+    }
+    cx.notify();
+  }
+
+  onDiffScrollWheel(e, maxScrollX, cx, allowVerticalAsHorizontal = false) {
+    if (this.wrapLines || maxScrollX <= 0) return;
+    const dx = e.delta?.x ?? 0;
+    const dy = e.delta?.y ?? 0;
+    let delta = dx;
+    if (Math.abs(delta) < 0.25 && (allowVerticalAsHorizontal || e.modifiers?.shift)) {
+      delta = dy;
+    }
+    if (Math.abs(delta) < 0.25) return;
+    const cur = Math.min(this.scrollX, maxScrollX);
+    if (this.setScrollX(cur - delta, maxScrollX, cx)) {
+      cx.stop_propagation();
+    }
+  }
+
+  commitsArg() {
+    return this.scope === "commits" ? "30" : "0";
+  }
+
+  mergeStatus(st) {
+    if (
+      st &&
+      (!st.commits || st.commits.length === 0) &&
+      this.status?.root === st.root &&
+      this.status?.commits?.length
+    ) {
+      st.commits = this.status.commits;
+    }
+    this.status = st;
+  }
+
+  markWatchSuppression(ms = 650, path = null) {
+    this.suppressWatchUntil = Date.now() + ms;
+    this.suppressedPath = path;
+  }
+
+  acquireOpLock() {
+    this.pendingOps += 1;
+    const prev = this.opTail ?? Promise.resolve();
+    let releaseNext;
+    const current = new Promise((resolve) => {
+      releaseNext = resolve;
+    });
+    this.opTail = current;
+    return prev.then(() => () => {
+      this.pendingOps = Math.max(0, this.pendingOps - 1);
+      releaseNext();
+    });
+  }
+
+  async syncStatusOnly(cx) {
+    const loc = currentLocation();
+    if (!loc.cwd) return;
+    try {
+      const st = await this.api("status", ["--commits", this.commitsArg()], loc);
+      if (JSON.stringify(currentLocation()) !== this.contextKey) return;
+      this.mergeStatus(st);
+      if (this.scope !== "commits" && this.selectedPath) {
+        const list = this.activeFiles();
+        if (!list.some((f) => f.path === this.selectedPath)) {
+          this.selectedPath = list.length ? list[0].path : null;
+          if (this.selectedPath) {
+            this.expandedFolds.clear();
+            await this.loadDiff(this.selectedPath, cx, false);
+          } else {
+            this.diff = null;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  async drainQueuedSync(cx) {
+    if (this.pendingOps > 0) return;
+    if (this.needsFullReconcile) {
+      this.needsFullReconcile = false;
+      this.needsStatusSync = false;
+      this.refreshStatus(cx, true, { forceDiff: true });
+      return;
+    }
+    if (this.needsStatusSync) {
+      this.needsStatusSync = false;
+      await this.syncStatusOnly(cx);
+      cx.notify();
+    }
+  }
+
+  refreshStatus(cx, quiet = false, watchHint = null) {
     if (!window()) return;
     const loc = currentLocation();
     const locKey = JSON.stringify(loc);
@@ -236,9 +880,16 @@ export default class OmniDiffMod extends View {
       this.selectedCommit = null;
       this.commitFiles = [];
       this.expandedFolds.clear();
+      this.wrapCache = null;
+      this.resetScrollX();
       this.error = null;
       this.banner = null;
       this.watchedRoot = null;
+      this.pendingWatch = null;
+      if (this.watchDebounceTask) {
+        this.watchDebounceTask.cancel();
+        this.watchDebounceTask = null;
+      }
     }
     if (!loc.cwd) {
       this.error = "No active workspace folder";
@@ -246,12 +897,25 @@ export default class OmniDiffMod extends View {
       return;
     }
 
+    const mutSeq = this.mutationSeq;
+    const prevEntry =
+      !switchedContext && this.selectedPath
+        ? this.activeFiles().find((f) => f.path === this.selectedPath) ?? null
+        : null;
     if (!quiet) this.loadingStatus = true;
+
     cx.spawn(async (cx) => {
       try {
-        const st = await this.api("status", ["--commits", "25"], loc);
-        if (JSON.stringify(currentLocation()) !== locKey) return;
-        this.status = st;
+        const st = await this.api("status", ["--commits", this.commitsArg()], loc);
+        if (
+          JSON.stringify(currentLocation()) !== locKey ||
+          this.busy ||
+          this.pendingOps > 0 ||
+          mutSeq !== this.mutationSeq
+        ) {
+          return;
+        }
+        this.mergeStatus(st);
         this.error = null;
         this.watchRepo(st.root, loc.on, cx);
 
@@ -262,15 +926,35 @@ export default class OmniDiffMod extends View {
           }
         } else {
           const list = this.activeFiles();
+          const prevPath = this.selectedPath;
           if (this.selectedPath && !list.some((f) => f.path === this.selectedPath)) {
             this.selectedPath = null;
             this.diff = null;
           }
           if (!this.selectedPath && list.length > 0) {
-            this.selectedPath = list[0].path;
+            this.selectedPath = (
+              (this.scope === "all" ? list.find((f) => f.unstaged_part) : null) ?? list[0]
+            ).path;
           }
           if (this.selectedPath) {
-            await this.loadDiff(this.selectedPath, cx, true);
+            const switched = this.selectedPath !== prevPath;
+            if (switched) this.expandedFolds.clear();
+            const nextEntry = list.find((f) => f.path === this.selectedPath) ?? null;
+            const canSkipDiff =
+              quiet &&
+              !switched &&
+              !watchHint?.forceDiff &&
+              this.diff?.path === this.selectedPath &&
+              sameFileEntry(prevEntry, nextEntry) &&
+              ((watchHint?.paths &&
+                !watchHint.wildcard &&
+                !watchHint.touchesGit &&
+                !watchHint.paths.has(this.selectedPath) &&
+                (!nextEntry?.old_path || !watchHint.paths.has(nextEntry.old_path))) ||
+                (watchHint?.timerPoll && this.scope === "staged"));
+            if (!canSkipDiff) {
+              await this.loadDiff(this.selectedPath, cx, !switched);
+            }
           } else {
             this.diff = null;
           }
@@ -315,7 +999,8 @@ export default class OmniDiffMod extends View {
       return;
     }
     const seq = ++this.reqSeq;
-    this.loadingDiff = true;
+    const silentReload = keepScroll && this.diff?.path === path;
+    if (!silentReload) this.loadingDiff = true;
     const apiScope = this.scope === "commits" ? "commit" : this.scope;
     const args = ["--scope", apiScope, "--path", path, "--preset", this.preset];
     if (entry?.old_path) args.push("--old-path", entry.old_path);
@@ -331,14 +1016,17 @@ export default class OmniDiffMod extends View {
       if (seq !== this.reqSeq) return;
       const prevChunk = this.activeChunk;
       this.diff = d;
+      this.wrapCache = null;
       if (!keepScroll) {
-        this.activeChunk = 0;
+        this.resetScrollX();
+        const firstUnstaged =
+          this.scope === "all" && d.chunks?.length
+            ? d.chunks.findIndex((c) => !c.staged && c.patchable)
+            : -1;
+        this.activeChunk = firstUnstaged >= 0 ? firstUnstaged : 0;
         if (d.chunks?.length) {
-          const row =
-            this.effectiveViewMode() === "split"
-              ? d.chunks[0].split_row
-              : d.chunks[0].unified_row;
-          this.diffScroll.scroll_to_item(Math.max(0, row), "top");
+          const row = this.visualRowForChunk(this.activeChunk);
+          this.diffScroll.scroll_to_item(Math.max(0, row - 1), "top");
         } else {
           this.diffScroll.scroll_to_item(0, "top");
         }
@@ -377,12 +1065,20 @@ export default class OmniDiffMod extends View {
     this.banner = null;
     cx.spawn(async (cx) => {
       if (nextScope === "commits") {
+        if (!this.status?.commits?.length) {
+          try {
+            const st = await this.api("status", ["--commits", "30"]);
+            this.mergeStatus(st);
+          } catch {}
+        }
         const first = this.status?.commits?.[0]?.hash;
         if (first) await this.selectCommit(first, cx, true);
       } else {
         const list = this.activeFiles();
         if (list.length > 0) {
-          this.selectedPath = list[0].path;
+          this.selectedPath = (
+            (nextScope === "all" ? list.find((f) => f.unstaged_part) : null) ?? list[0]
+          ).path;
           await this.loadDiff(this.selectedPath, cx, false);
         }
       }
@@ -394,6 +1090,11 @@ export default class OmniDiffMod extends View {
   cycleViewMode(cx) {
     const cur = this.effectiveViewMode();
     this.viewPref = cur === "split" ? "unified" : "split";
+    this.resetScrollX();
+    if (this.diff?.chunks?.length) {
+      const row = this.visualRowForChunk(this.activeChunk);
+      this.diffScroll.scroll_to_item(Math.max(0, row - 1), "top");
+    }
     cx.notify();
   }
 
@@ -431,9 +1132,8 @@ export default class OmniDiffMod extends View {
     const chunks = this.diff?.chunks ?? [];
     if (idx < 0 || idx >= chunks.length) return;
     this.activeChunk = idx;
-    const c = chunks[idx];
-    const row = this.effectiveViewMode() === "split" ? c.split_row : c.unified_row;
-    this.diffScroll.scroll_to_item(row, "center");
+    const row = this.visualRowForChunk(idx);
+    this.diffScroll.scroll_to_item(Math.max(0, row - 1), "top");
     cx.notify();
   }
 
@@ -480,37 +1180,113 @@ export default class OmniDiffMod extends View {
     }
   }
 
-  runMutation(label, sub, args, cx) {
-    if (this.busy) return;
+  setChunkRowFlag(chunk, field, value) {
+    const d = this.diff;
+    if (!d || !chunk) return;
+    const uRow = d.unified_rows?.[chunk.unified_row];
+    if (uRow && uRow.kind === "chunk") uRow[field] = value;
+    const sRow = d.split_rows?.[chunk.split_row];
+    if (sRow && sRow.kind === "chunk") sRow[field] = value;
+  }
+
+  updateStatusFileFlags(path, patchFn) {
+    if (!this.status) return;
+    for (const key of ["all", "unstaged", "staged"]) {
+      const arr = this.status[key];
+      if (!Array.isArray(arr)) continue;
+      for (const f of arr) {
+        if (f.path === path) patchFn(f);
+      }
+    }
+  }
+
+  runMutation(label, sub, args, cx, opts = {}) {
+    if (opts.guardBusy && this.busy) return;
     this.busy = true;
+    this.mutationSeq++;
     this.banner = null;
+
     cx.spawn(async (cx) => {
+      const release = await this.acquireOpLock();
+      const prevList = this.activeFiles().map((f) => f.path);
+      const prevSelected = this.selectedPath;
+      const prevIdx = prevSelected ? prevList.indexOf(prevSelected) : -1;
       try {
+        this.markWatchSuppression(750, opts.targetPath ?? null);
         const res = await this.api(sub, args);
+        this.markWatchSuppression(750, opts.targetPath ?? null);
         if (label) this.banner = label;
-        await this.refreshAfterMutation(cx);
+        await this.refreshAfterMutation(cx, {
+          sub,
+          prevList,
+          prevSelected,
+          prevIdx,
+          targetPath: opts.targetPath ?? null,
+        });
         return res;
       } catch (e) {
-        this.banner = String(e?.message ?? e);
+        this.banner = String(e?.message ?? e).replace(/\s*\n\s*/g, " · ");
       } finally {
-        this.busy = false;
+        release();
+        if (this.pendingOps === 0) {
+          this.busy = false;
+          await this.drainQueuedSync(cx);
+        }
         cx.notify();
       }
     });
     cx.notify();
   }
 
-  async refreshAfterMutation(cx) {
+  async refreshAfterMutation(cx, meta = {}) {
+    const {
+      sub = "",
+      prevList = [],
+      prevSelected = this.selectedPath,
+      prevIdx = -1,
+      targetPath = null,
+    } = meta;
     const loc = currentLocation();
-    const st = await this.api("status", ["--commits", "25"], loc);
-    this.status = st;
+    const st = await this.api("status", ["--commits", this.commitsArg()], loc);
+    this.mergeStatus(st);
     if (this.scope !== "commits") {
       const list = this.activeFiles();
-      if (this.selectedPath && !list.some((f) => f.path === this.selectedPath)) {
-        this.selectedPath = list[0]?.path ?? null;
-      }
+      const stillEntry = prevSelected ? list.find((f) => f.path === prevSelected) : null;
+      const actedOnSelected = !targetPath || targetPath === prevSelected;
+      const advanceFromStage =
+        actedOnSelected &&
+        (sub === "stage-file" ||
+          (sub === "stage-chunk" && (!stillEntry || !stillEntry.unstaged_part)));
+
+      this.selectedPath = pickNextPathAfterMutation(
+        list,
+        prevList,
+        prevSelected,
+        prevIdx,
+        advanceFromStage
+      );
+
       if (this.selectedPath) {
-        await this.loadDiff(this.selectedPath, cx, true);
+        const switchedFile = this.selectedPath !== prevSelected;
+        if (switchedFile) {
+          this.expandedFolds.clear();
+        }
+        await this.loadDiff(this.selectedPath, cx, !switchedFile);
+        if (
+          !switchedFile &&
+          sub === "stage-chunk" &&
+          this.scope === "all" &&
+          stillEntry?.unstaged_part
+        ) {
+          const chunks = this.diff?.chunks ?? [];
+          for (let off = 0; off < chunks.length; off++) {
+            const candIdx = (this.activeChunk + off) % chunks.length;
+            if (!chunks[candIdx].staged && chunks[candIdx].patchable) {
+              this.jumpToChunk(candIdx, cx);
+              break;
+            }
+          }
+        }
       } else {
         this.diff = null;
       }
@@ -524,38 +1300,40 @@ export default class OmniDiffMod extends View {
   }
 
   stageActiveChunk(cx) {
+    if (!this.diff || this.scope === "staged" || this.scope === "commits") return;
+    const targetPath = this.diff.path;
+    const oldPath = this.diff.old_path ?? null;
+    const entry = this.activeFiles().find((f) => f.path === targetPath);
+    if ((this.diff.chunks?.length ?? 0) === 0) {
+      if (!entry || entry.unstaged_part) {
+        this.stageFile(targetPath, cx);
+      }
+      return;
+    }
     const c = this.currentChunk();
-    if (!c || !c.patchable || !this.diff || this.scope === "staged" || this.scope === "commits") return;
-    const scope = this.scope === "unstaged" ? "unstaged" : "all";
-    this.runMutation(
-      `Staged hunk ${c.index + 1} in ${this.diff.path}`,
-      "stage-chunk",
-      [
-        "--scope",
-        scope,
-        "--path",
-        this.diff.path,
-        "--b-start",
-        String(c.b_start),
-        "--b-end",
-        String(c.b_end),
-        "--a-start",
-        String(c.a_start),
-        "--a-end",
-        String(c.a_end),
-        "--sig",
-        c.signature,
-      ],
-      cx
-    );
-  }
+    if (!c || !c.patchable) return;
 
-  unstageActiveChunk(cx) {
-    const c = this.currentChunk();
-    if (!c || !c.patchable || !this.diff || this.scope !== "staged") return;
+    const chunks = this.diff.chunks ?? [];
+    if (this.scope === "all") {
+      if (entry && !entry.unstaged_part) return;
+      if (c.staged) {
+        for (let off = 1; off < chunks.length; off++) {
+          const candIdx = (this.activeChunk + off) % chunks.length;
+          if (!chunks[candIdx].staged && chunks[candIdx].patchable) {
+            this.jumpToChunk(candIdx, cx);
+            return;
+          }
+        }
+        return;
+      }
+    }
+
+    const scope = this.scope === "unstaged" ? "unstaged" : "all";
     const args = [
+      "--scope",
+      scope,
       "--path",
-      this.diff.path,
+      targetPath,
       "--b-start",
       String(c.b_start),
       "--b-end",
@@ -567,19 +1345,143 @@ export default class OmniDiffMod extends View {
       "--sig",
       c.signature,
     ];
-    if (this.diff.old_path) args.push("--old-path", this.diff.old_path);
-    this.runMutation(`Unstaged hunk ${c.index + 1}`, "unstage-chunk", args, cx);
+    if (oldPath) args.push("--old-path", oldPath);
+
+    // Fast 0ms optimistic path in `all` scope when other unstaged hunks remain in this file:
+    // HEAD (`b_start..b_end`) and Working Tree (`a_start..a_end`) are invariant across index stages.
+    if (this.scope === "all") {
+      let nextUnstaged = -1;
+      for (let off = 1; off < chunks.length; off++) {
+        const candIdx = (this.activeChunk + off) % chunks.length;
+        if (!chunks[candIdx].staged && chunks[candIdx].patchable) {
+          nextUnstaged = candIdx;
+          break;
+        }
+      }
+
+      if (nextUnstaged >= 0) {
+        c.staged = true;
+        this.setChunkRowFlag(c, "staged", true);
+        this.updateStatusFileFlags(targetPath, (f) => {
+          f.staged_part = true;
+        });
+        this.banner = `Staged hunk ${c.index + 1}/${chunks.length}`;
+        this.mutationSeq++;
+        this.jumpToChunk(nextUnstaged, cx);
+
+        cx.spawn(async (cx) => {
+          const release = await this.acquireOpLock();
+          try {
+            this.markWatchSuppression(750, null);
+            await this.api("stage-chunk", args);
+            this.markWatchSuppression(750, null);
+            this.needsStatusSync = true;
+          } catch (e) {
+            this.banner = String(e?.message ?? e).replace(/\s*\n\s*/g, " · ");
+            this.needsFullReconcile = true;
+          } finally {
+            release();
+            await this.drainQueuedSync(cx);
+            cx.notify();
+          }
+        });
+        return;
+      }
+
+      // Last unstaged hunk in file: update badge immediately, then run full file-advance flow
+      c.staged = true;
+      this.setChunkRowFlag(c, "staged", true);
+    }
+
+    this.runMutation(
+      `Staged hunk ${c.index + 1} in ${targetPath}`,
+      "stage-chunk",
+      args,
+      cx,
+      { targetPath, guardBusy: scope !== "all" }
+    );
+  }
+
+  unstageActiveChunk(cx) {
+    if (!this.diff || (this.scope !== "staged" && this.scope !== "all")) return;
+    const targetPath = this.diff.path;
+    const oldPath = this.diff.old_path ?? null;
+    const entry = this.activeFiles().find((f) => f.path === targetPath);
+    if ((this.diff.chunks?.length ?? 0) === 0) {
+      if (this.scope === "staged" || entry?.staged_part) {
+        this.unstageFile(targetPath, cx);
+      }
+      return;
+    }
+    const c = this.currentChunk();
+    if (!c || !c.patchable) return;
+    if (this.scope === "all" && !c.staged) return;
+    const scope = this.scope === "staged" ? "staged" : "all";
+    const args = [
+      "--scope",
+      scope,
+      "--path",
+      targetPath,
+      "--b-start",
+      String(c.b_start),
+      "--b-end",
+      String(c.b_end),
+      "--a-start",
+      String(c.a_start),
+      "--a-end",
+      String(c.a_end),
+      "--sig",
+      c.signature,
+    ];
+    if (oldPath) args.push("--old-path", oldPath);
+
+    if (this.scope === "all") {
+      c.staged = false;
+      this.setChunkRowFlag(c, "staged", false);
+      const anyStillStaged = (this.diff.chunks ?? []).some((h) => h.staged);
+      this.updateStatusFileFlags(targetPath, (f) => {
+        f.unstaged_part = true;
+        f.staged_part = anyStillStaged;
+      });
+      this.banner = `Unstaged hunk ${c.index + 1}/${this.diff.chunks?.length ?? 1}`;
+      this.mutationSeq++;
+      cx.notify();
+
+      cx.spawn(async (cx) => {
+        const release = await this.acquireOpLock();
+        try {
+          this.markWatchSuppression(750, null);
+          await this.api("unstage-chunk", args);
+          this.markWatchSuppression(750, null);
+          this.needsStatusSync = true;
+        } catch (e) {
+          this.banner = String(e?.message ?? e).replace(/\s*\n\s*/g, " · ");
+          this.needsFullReconcile = true;
+        } finally {
+          release();
+          await this.drainQueuedSync(cx);
+          cx.notify();
+        }
+      });
+      return;
+    }
+
+    this.runMutation(`Unstaged hunk ${c.index + 1}`, "unstage-chunk", args, cx, {
+      targetPath,
+      guardBusy: true,
+    });
   }
 
   revertActiveChunk(cx) {
     const c = this.currentChunk();
     if (!c || !c.patchable || !this.diff || this.scope === "staged" || this.scope === "commits") return;
+    const targetPath = this.diff.path;
     const scope = this.scope === "unstaged" ? "unstaged" : "all";
     const args = [
       "--scope",
       scope,
       "--path",
-      this.diff.path,
+      targetPath,
       "--b-start",
       String(c.b_start),
       "--b-end",
@@ -597,33 +1499,100 @@ export default class OmniDiffMod extends View {
       `Reverted hunk ${c.index + 1} · Press Undo (z) to restore`,
       "revert-chunk",
       args,
-      cx
+      cx,
+      { targetPath, guardBusy: true }
     );
   }
 
   toggleChunkReview(cx) {
     const c = this.currentChunk();
     if (!c || !this.diff) return;
-    this.runMutation(
-      null,
-      "review-toggle",
-      ["--path", this.diff.path, "--chunk-sig", c.signature],
-      cx
-    );
+    const targetPath = this.diff.path;
+    const sig = c.signature;
+    const next = !c.reviewed;
+    c.reviewed = next;
+    this.setChunkRowFlag(c, "reviewed", next);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      const release = await this.acquireOpLock();
+      try {
+        const res = await this.api("review-toggle", [
+          "--path",
+          targetPath,
+          "--chunk-sig",
+          sig,
+        ]);
+        if (typeof res?.reviewed === "boolean" && this.diff?.path === targetPath) {
+          const match = this.diff.chunks?.find((h) => h.signature === sig);
+          if (match && match.reviewed !== res.reviewed) {
+            match.reviewed = res.reviewed;
+            this.setChunkRowFlag(match, "reviewed", res.reviewed);
+          }
+        }
+      } catch (e) {
+        c.reviewed = !next;
+        this.setChunkRowFlag(c, "reviewed", !next);
+        this.banner = String(e?.message ?? e).replace(/\s*\n\s*/g, " · ");
+      } finally {
+        release();
+        await this.drainQueuedSync(cx);
+        cx.notify();
+      }
+    });
   }
 
   toggleFileReview(path, fileSig, cx) {
+    const existing = this.activeFiles().find((f) => f.path === path);
+    const next = !(existing?.reviewed ?? false);
+    this.updateStatusFileFlags(path, (f) => {
+      f.reviewed = next;
+    });
+    if (this.diff?.path === path) {
+      this.diff.file_reviewed = next;
+    }
+    cx.notify();
+
     const args = ["--path", path];
     if (fileSig) args.push("--file-sig", fileSig);
-    this.runMutation(null, "review-toggle", args, cx);
+    cx.spawn(async (cx) => {
+      const release = await this.acquireOpLock();
+      try {
+        const res = await this.api("review-toggle", args);
+        if (typeof res?.reviewed === "boolean") {
+          this.updateStatusFileFlags(path, (f) => {
+            f.reviewed = res.reviewed;
+          });
+        }
+      } catch (e) {
+        this.updateStatusFileFlags(path, (f) => {
+          f.reviewed = !next;
+        });
+        this.banner = String(e?.message ?? e).replace(/\s*\n\s*/g, " · ");
+      } finally {
+        release();
+        await this.drainQueuedSync(cx);
+        cx.notify();
+      }
+    });
   }
 
   stageFile(path, cx) {
-    this.runMutation(`Staged ${path}`, "stage-file", ["--path", path], cx);
+    const entry = this.activeFiles().find((f) => f.path === path);
+    const args = ["--path", path];
+    if (entry?.old_path) args.push("--old-path", entry.old_path);
+    this.runMutation(`Staged ${path}`, "stage-file", args, cx, {
+      targetPath: path,
+    });
   }
 
   unstageFile(path, cx) {
-    this.runMutation(`Unstaged ${path}`, "unstage-file", ["--path", path], cx);
+    const entry = this.activeFiles().find((f) => f.path === path);
+    const args = ["--path", path];
+    if (entry?.old_path) args.push("--old-path", entry.old_path);
+    this.runMutation(`Unstaged ${path}`, "unstage-file", args, cx, {
+      targetPath: path,
+    });
   }
 
   discardFile(path, cx) {
@@ -632,13 +1601,16 @@ export default class OmniDiffMod extends View {
       `Discarded ${path} · Press Undo (z) to restore`,
       "discard-file",
       ["--scope", scope, "--path", path],
-      cx
+      cx,
+      { targetPath: path, guardBusy: true }
     );
   }
 
   undoLast(cx) {
     if (!this.status?.undo_count) return;
-    this.runMutation("Restored previous snapshot from Undo journal", "undo", [], cx);
+    this.runMutation("Restored previous snapshot from Undo journal", "undo", [], cx, {
+      guardBusy: true,
+    });
   }
 
   commit(cx) {
@@ -649,12 +1621,16 @@ export default class OmniDiffMod extends View {
     if (!hasStaged && !hasAny) return;
 
     this.busy = true;
+    this.mutationSeq++;
     this.banner = null;
     cx.spawn(async (cx) => {
+      const release = await this.acquireOpLock();
       try {
+        this.markWatchSuppression(900, null);
         const args = ["--message", msg];
         if (!hasStaged) args.push("--stage-all");
         await this.api("commit", args);
+        this.markWatchSuppression(900, null);
         this.commitMessage = "";
         this.commitInput.set_value("");
         this.banner = "Committed changes";
@@ -662,7 +1638,11 @@ export default class OmniDiffMod extends View {
       } catch (e) {
         this.banner = `Commit failed: ${e?.message ?? e}`;
       } finally {
-        this.busy = false;
+        release();
+        if (this.pendingOps === 0) {
+          this.busy = false;
+          await this.drainQueuedSync(cx);
+        }
         cx.notify();
       }
     });
@@ -746,7 +1726,11 @@ export default class OmniDiffMod extends View {
         cx.stop_propagation();
         break;
       case "s":
-        this.stageActiveChunk(cx);
+        if (e.modifiers?.shift || e.key_char === "S") {
+          if (this.selectedPath) this.stageFile(this.selectedPath, cx);
+        } else {
+          this.stageActiveChunk(cx);
+        }
         cx.stop_propagation();
         break;
       case "S":
@@ -754,7 +1738,11 @@ export default class OmniDiffMod extends View {
         cx.stop_propagation();
         break;
       case "u":
-        this.unstageActiveChunk(cx);
+        if (e.modifiers?.shift || e.key_char === "U") {
+          if (this.selectedPath) this.unstageFile(this.selectedPath, cx);
+        } else {
+          this.unstageActiveChunk(cx);
+        }
         cx.stop_propagation();
         break;
       case "U":
@@ -789,6 +1777,49 @@ export default class OmniDiffMod extends View {
         this.cycleViewMode(cx);
         cx.stop_propagation();
         break;
+      case "w":
+        this.toggleWrapLines(cx);
+        cx.stop_propagation();
+        break;
+      case "left":
+      case "h":
+      case "H":
+        this.nudgeScrollX(
+          e.modifiers?.shift || e.key === "H" ? -240 : -80,
+          cx
+        );
+        cx.stop_propagation();
+        break;
+      case "right":
+      case "l":
+      case "L":
+        this.nudgeScrollX(
+          e.modifiers?.shift || e.key === "L" ? 240 : 80,
+          cx
+        );
+        cx.stop_propagation();
+        break;
+      case "0":
+      case "home":
+        if (!this.wrapLines) {
+          const { maxScrollX } = this.diffLayoutMetrics();
+          this.setScrollX(0, maxScrollX, cx);
+          cx.stop_propagation();
+        }
+        break;
+      case "$":
+      case "end":
+        if (!this.wrapLines) {
+          const { maxScrollX } = this.diffLayoutMetrics();
+          this.setScrollX(maxScrollX, maxScrollX, cx);
+          cx.stop_propagation();
+        }
+        break;
+      case "b":
+        this.sidebarCollapsed = !this.sidebarCollapsed;
+        cx.stop_propagation();
+        cx.notify();
+        break;
       case "r":
         this.refreshStatus(cx);
         cx.stop_propagation();
@@ -813,19 +1844,19 @@ export default class OmniDiffMod extends View {
 
   // ---- Rendering Helpers ---------------------------------------------------
 
-  renderSegments(segs, t) {
+  renderSegments(segs, t, pal) {
     return segs.map((seg) => {
       if (!seg.op) {
         return div().flex_none().whitespace_nowrap().child(seg.t);
       }
       const bg =
         seg.op === "i"
-          ? withAlpha(t.ansi2, "3a")
+          ? pal.segI
           : seg.op === "d"
-            ? withAlpha(t.ansi1, "3a")
+            ? pal.segD
             : seg.op === "u"
-              ? withAlpha(t.ansi3, "40")
-              : withAlpha(t.ansi4, "28");
+              ? pal.segU
+              : pal.segM;
       const fg = seg.op === "m" ? t.muted : t.foreground;
       return div()
         .flex_none()
@@ -837,11 +1868,11 @@ export default class OmniDiffMod extends View {
     });
   }
 
-  rowBgColor(tag, t) {
-    if (tag === "i") return withAlpha(t.ansi2, "14");
-    if (tag === "d") return withAlpha(t.ansi1, "14");
-    if (tag === "u") return withAlpha(t.ansi3, "12");
-    if (tag === "m") return withAlpha(t.ansi4, "12");
+  rowBgColor(tag, pal) {
+    if (tag === "i") return pal.rowI;
+    if (tag === "d") return pal.rowD;
+    if (tag === "u") return pal.rowU;
+    if (tag === "m") return pal.rowM;
     return null;
   }
 
@@ -853,7 +1884,7 @@ export default class OmniDiffMod extends View {
     return t.dim;
   }
 
-  renderChunkBanner(row, t) {
+  renderChunkBanner(row, t, pal) {
     const active = row.chunk_idx === this.activeChunk;
     return h_flex()
       .w_full()
@@ -862,6 +1893,7 @@ export default class OmniDiffMod extends View {
       .px(10)
       .gap(8)
       .items_center()
+      .overflow_hidden()
       .bg(active ? t.selected : t.raised)
       .border_l(2)
       .border_color(active ? t.accent : t.border)
@@ -870,13 +1902,15 @@ export default class OmniDiffMod extends View {
           .flex_none()
           .text_size(10.5)
           .font_semibold()
+          .whitespace_nowrap()
           .text_color(active ? t.foreground : t.muted)
           .child(row.text ?? "")
       )
       .when(Boolean(row.breadcrumb), (el) =>
         el.child(
           div()
-            .flex_none()
+            .min_w(0)
+            .truncate()
             .text_size(10.5)
             .text_color(t.ansi4)
             .child(`@ ${row.breadcrumb}`)
@@ -885,22 +1919,39 @@ export default class OmniDiffMod extends View {
       .when(Boolean(row.move_hint), (el) =>
         el.child(
           div()
+            .flex_none()
             .px(5)
             .rounded(3)
             .bg(t.surface)
             .text_size(10)
+            .whitespace_nowrap()
             .text_color(t.ansi6)
             .child(row.move_hint)
+        )
+      )
+      .when(this.scope === "all" && Boolean(row.staged), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(5)
+            .rounded(3)
+            .bg(pal.stagedBg)
+            .text_size(10)
+            .whitespace_nowrap()
+            .text_color(t.ansi2)
+            .child("Staged")
         )
       )
       .when(Boolean(row.reviewed), (el) =>
         el.child(
           div()
+            .flex_none()
             .px(5)
             .rounded(3)
-            .bg(withAlpha(t.ansi2, "28"))
+            .bg(pal.reviewedBg)
             .text_size(10)
-            .text_color(t.ansi2)
+            .whitespace_nowrap()
+            .text_color(t.ansi6)
             .child("✓ Reviewed")
         )
       );
@@ -920,26 +1971,27 @@ export default class OmniDiffMod extends View {
       .child(row.text ?? "… unchanged lines …");
   }
 
-  renderUnifiedRow(row, t) {
-    if (row.kind === "chunk") return this.renderChunkBanner(row, t);
+  renderUnifiedRow(row, t, pal, gutterW, scrollX = 0) {
+    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
     if (row.kind === "elide") return this.renderElideBanner(row, t);
 
     const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
-    const bg = this.rowBgColor(row.row_bg, t);
+    const bg = this.rowBgColor(row.row_bg, pal);
     const marker = row.marker ?? " ";
     return h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
       .items_center()
+      .overflow_hidden()
       .when(Boolean(bg), (el) => el.bg(bg))
       .border_l(2)
       .border_color(active ? t.accent : "#00000000")
       .child(
         div()
-          .w(42)
+          .w(gutterW)
           .flex_none()
-          .px(4)
+          .px(3)
           .text_right()
           .whitespace_nowrap()
           .text_color(t.dim)
@@ -947,9 +1999,9 @@ export default class OmniDiffMod extends View {
       )
       .child(
         div()
-          .w(42)
+          .w(gutterW)
           .flex_none()
-          .px(4)
+          .px(3)
           .text_right()
           .whitespace_nowrap()
           .text_color(t.dim)
@@ -957,26 +2009,43 @@ export default class OmniDiffMod extends View {
       )
       .child(
         div()
-          .w(16)
+          .w(15)
           .flex_none()
           .text_center()
           .text_color(this.markerColor(marker, t))
           .child(marker)
       )
       .child(
-        h_flex()
+        div()
           .flex_1()
           .min_w(0)
+          .h_full()
+          .overflow_hidden()
+          .flex()
           .items_center()
-          .children(this.renderSegments(row.segs ?? [], t))
+          .child(
+            h_flex()
+              .flex_none()
+              .pr(16)
+              .items_center()
+              .when(scrollX > 0, (el) => el.ml(-scrollX))
+              .children(this.renderSegments(row.segs ?? [], t, pal))
+          )
       );
   }
 
-  renderSplitSide(cell, t) {
+  renderSplitSide(cell, t, pal, gutterW, scrollX = 0) {
     if (!cell) {
-      return h_flex().flex_1().min_w(0).h(ROW_H).bg(withAlpha(t.chrome, "88"));
+      return h_flex().flex_1().min_w(0).h(ROW_H).bg(pal.emptySplit);
     }
-    const bg = this.rowBgColor(cell.row_bg, t);
+    const bg = this.rowBgColor(cell.row_bg, pal);
+    if (cell.pad) {
+      return h_flex()
+        .flex_1()
+        .min_w(0)
+        .h(ROW_H)
+        .when(Boolean(bg), (el) => el.bg(bg));
+    }
     return h_flex()
       .flex_1()
       .min_w(0)
@@ -986,13 +2055,13 @@ export default class OmniDiffMod extends View {
       .when(Boolean(bg), (el) => el.bg(bg))
       .child(
         div()
-          .w(42)
+          .w(gutterW)
           .flex_none()
-          .px(4)
+          .px(3)
           .text_right()
           .whitespace_nowrap()
           .text_color(t.dim)
-          .child(String(cell.line_no))
+          .child(cell.line_no != null ? String(cell.line_no) : "")
       )
       .child(
         div()
@@ -1003,16 +2072,26 @@ export default class OmniDiffMod extends View {
           .child(cell.marker)
       )
       .child(
-        h_flex()
+        div()
           .flex_1()
           .min_w(0)
+          .h_full()
+          .overflow_hidden()
+          .flex()
           .items_center()
-          .children(this.renderSegments(cell.segs ?? [], t))
+          .child(
+            h_flex()
+              .flex_none()
+              .pr(16)
+              .items_center()
+              .when(scrollX > 0, (el) => el.ml(-scrollX))
+              .children(this.renderSegments(cell.segs ?? [], t, pal))
+          )
       );
   }
 
-  renderSplitRow(row, t) {
-    if (row.kind === "chunk") return this.renderChunkBanner(row, t);
+  renderSplitRow(row, t, pal, gutterW, scrollX = 0) {
+    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
     if (row.kind === "elide") return this.renderElideBanner(row, t);
 
     const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
@@ -1021,11 +2100,12 @@ export default class OmniDiffMod extends View {
       .h(ROW_H)
       .flex_none()
       .items_center()
+      .overflow_hidden()
       .border_l(2)
       .border_color(active ? t.accent : "#00000000")
-      .child(this.renderSplitSide(row.left, t))
+      .child(this.renderSplitSide(row.left, t, pal, gutterW, scrollX))
       .child(div().w(1).h(ROW_H).flex_none().bg(t.border))
-      .child(this.renderSplitSide(row.right, t));
+      .child(this.renderSplitSide(row.right, t, pal, gutterW, scrollX));
   }
 
   renderBinaryView(d, t) {
@@ -1258,20 +2338,34 @@ export default class OmniDiffMod extends View {
       .child(label);
   }
 
-  renderHunkToolbar(t) {
+  renderHunkToolbar(t, pal) {
     const d = this.diff;
     if (!d) return null;
     const chunks = d.chunks ?? [];
     const cur = this.currentChunk();
-    const canMutate = this.scope !== "commits" && !this.busy;
+    const editable = this.scope !== "commits";
     const isStaged = this.scope === "staged";
+    const paneW = this.diffPaneWidth();
+    const compactActions = paneW < 430;
+    const font = this.codeFont();
+    const stop = (_e, cx) => cx.stop_propagation();
+    const fileEntry = this.activeFiles().find((f) => f.path === d.path);
+    const canStageHunk =
+      this.scope === "unstaged" ||
+      (this.scope === "all" && (!fileEntry || Boolean(fileEntry.unstaged_part)));
     const summaryLabel = d.summary ? SUMMARY_LABELS[d.summary] ?? d.summary : null;
 
-    const actionBtn = (id, label, icon, color, tip, handler, active = false) =>
-      h_flex()
+    const digits = String(Math.max(1, chunks.length)).length;
+    const counterW = Math.max(38, (digits * 2 + 1) * 7 + 10);
+
+    const actionBtn = (id, label, icon, color, tip, handler, opts = {}) => {
+      const { active = false, width = null } = opts;
+      const iconOnly = compactActions && Boolean(icon);
+      return h_flex()
         .id(id)
-        .h(22)
-        .px(7)
+        .h(24)
+        .when(width != null, (el) => el.w(width).justify_center())
+        .when(width == null, (el) => el.px(iconOnly ? 6 : 7))
         .gap(4)
         .flex_none()
         .items_center()
@@ -1282,172 +2376,280 @@ export default class OmniDiffMod extends View {
         .bg(active ? withAlpha(color, "24") : t.surface)
         .text_color(color ?? t.foreground)
         .text_size(11)
+        .whitespace_nowrap()
         .tooltip(tip)
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => handler(cx))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => {
+          this.handle.focus();
+          handler(cx);
+        })
         .when(Boolean(icon), (el) =>
-          el.child(svg(`${ICONS}/${icon}.svg`).size(11).text_color(color ?? t.foreground))
+          el.child(svg(`${ICONS}/${icon}.svg`).size(11.5).text_color(color ?? t.foreground))
         )
-        .child(label);
+        .when(!iconOnly, (el) => el.child(label));
+    };
+
+    const stageSlotW = compactActions ? 26 : 68;
+    const revertSlotW = compactActions ? 26 : 60;
+    const reviewSlotW = compactActions ? 26 : 74;
+    const hasSemanticCounts =
+      d.counts.insertions > 0 ||
+      d.counts.deletions > 0 ||
+      d.counts.updates > 0 ||
+      d.counts.moves > 0;
 
     return h_flex()
-      .h(32)
+      .h(34)
       .flex_none()
-      .px(10)
+      .px(8)
       .gap(6)
       .items_center()
+      .overflow_hidden()
       .bg(t.chrome)
       .border_b(1)
       .border_color(t.border)
-      .overflow_x_scrollbar()
-      .when(Boolean(d.language), (el) =>
+      .when(chunks.length > 0, (el) =>
         el.child(
-          div()
-            .px(5)
-            .py(1)
-            .rounded(4)
-            .bg(t.raised)
-            .text_size(10)
-            .text_color(t.muted)
-            .child(d.language)
+          h_flex()
+            .h(24)
+            .px(1)
+            .gap(1)
+            .flex_none()
+            .items_center()
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(
+              div()
+                .id("hunk-prev")
+                .w(24)
+                .h(22)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .cursor_pointer()
+                .text_color(t.muted)
+                .tooltip("Previous hunk (p / [)")
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  this.handle.focus();
+                  this.stepChunk(-1, cx);
+                })
+                .child(svg(`${ICONS}/chevron-left.svg`).size(13).text_color(t.muted))
+            )
+            .child(
+              div()
+                .w(counterW)
+                .flex_none()
+                .font_family(font)
+                .text_size(11)
+                .font_semibold()
+                .text_center()
+                .whitespace_nowrap()
+                .text_color(t.foreground)
+                .child(`${Math.min(this.activeChunk + 1, chunks.length)}/${chunks.length}`)
+            )
+            .child(
+              div()
+                .id("hunk-next")
+                .w(24)
+                .h(22)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .cursor_pointer()
+                .text_color(t.muted)
+                .tooltip("Next hunk (n / ])")
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  this.handle.focus();
+                  this.stepChunk(1, cx);
+                })
+                .child(svg(`${ICONS}/chevron-right.svg`).size(13).text_color(t.muted))
+            )
         )
       )
-      .when(Boolean(summaryLabel), (el) =>
-        el.child(
-          div()
-            .px(5)
-            .py(1)
-            .rounded(4)
-            .bg(withAlpha(t.ansi4, "24"))
-            .text_size(10)
-            .text_color(t.ansi4)
-            .child(summaryLabel)
-        )
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .overflow_hidden()
+          .when(paneW >= 380 && Boolean(d.language), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.raised)
+                .text_size(10)
+                .whitespace_nowrap()
+                .text_color(t.muted)
+                .child(d.language)
+            )
+          )
+          .when(paneW >= 440 && Boolean(summaryLabel), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(pal.summaryBg)
+                .text_size(10)
+                .whitespace_nowrap()
+                .text_color(t.ansi4)
+                .child(summaryLabel)
+            )
+          )
+          .when(paneW >= 540 && hasSemanticCounts, (el) =>
+            el.child(
+              h_flex()
+                .flex_none()
+                .gap(5)
+                .items_center()
+                .text_size(10.5)
+                .when(d.counts.insertions > 0, (x) =>
+                  x.child(div().whitespace_nowrap().text_color(t.ansi2).child(`+${d.counts.insertions}`))
+                )
+                .when(d.counts.deletions > 0, (x) =>
+                  x.child(div().whitespace_nowrap().text_color(t.ansi1).child(`−${d.counts.deletions}`))
+                )
+                .when(d.counts.updates > 0, (x) =>
+                  x.child(div().whitespace_nowrap().text_color(t.ansi3).child(`~${d.counts.updates}`))
+                )
+                .when(d.counts.moves > 0, (x) =>
+                  x.child(div().whitespace_nowrap().text_color(t.ansi4).child(`⇄${d.counts.moves}`))
+                )
+            )
+          )
       )
-      .when(d.counts.updates > 0 || d.counts.moves > 0, (el) =>
+      .when(chunks.length > 0, (el) =>
         el.child(
           h_flex()
             .gap(5)
+            .flex_none()
             .items_center()
-            .text_size(10.5)
-            .when(d.counts.insertions > 0, (x) =>
-              x.child(div().text_color(t.ansi2).child(`+${d.counts.insertions}`))
+            .when(Boolean(cur?.move_info?.target_chunk != null), (mEl) =>
+              mEl.child(
+                actionBtn(
+                  "hunk-jump-move",
+                  compactActions ? "⇄" : "Move",
+                  null,
+                  t.ansi6,
+                  "Jump to moved counterpart (m)",
+                  (cx) => this.jumpToChunk(cur.move_info.target_chunk, cx)
+                )
+              )
             )
-            .when(d.counts.deletions > 0, (x) =>
-              x.child(div().text_color(t.ansi1).child(`−${d.counts.deletions}`))
+            .when(editable && !isStaged && Boolean(cur?.patchable), (sEl) =>
+              sEl
+                .when(this.scope === "all" && Boolean(cur?.staged), (unEl) =>
+                  unEl.child(
+                    actionBtn(
+                      "hunk-unstage",
+                      "Unstage",
+                      "unstage",
+                      t.ansi3,
+                      "Unstage this hunk from index (u)",
+                      (cx) => this.unstageActiveChunk(cx),
+                      { width: stageSlotW }
+                    )
+                  )
+                )
+                .when(!(this.scope === "all" && Boolean(cur?.staged)) && canStageHunk, (stEl) =>
+                  stEl.child(
+                    actionBtn(
+                      "hunk-stage",
+                      "Stage",
+                      "stage",
+                      t.ansi2,
+                      "Accept / stage this hunk to Git index (s)",
+                      (cx) => this.stageActiveChunk(cx),
+                      { width: stageSlotW }
+                    )
+                  )
+                )
+                .child(
+                  actionBtn(
+                    "hunk-revert",
+                    "Revert",
+                    "revert",
+                    t.ansi1,
+                    "Reject / revert this hunk in working tree (x · reversible via Undo)",
+                    (cx) => this.revertActiveChunk(cx),
+                    { width: revertSlotW }
+                  )
+                )
             )
-            .when(d.counts.updates > 0, (x) =>
-              x.child(div().text_color(t.ansi3).child(`~${d.counts.updates}`))
+            .when(editable && isStaged && Boolean(cur?.patchable), (uEl) =>
+              uEl.child(
+                actionBtn(
+                  "hunk-unstage",
+                  "Unstage",
+                  "unstage",
+                  t.ansi3,
+                  "Unstage this hunk from index (u)",
+                  (cx) => this.unstageActiveChunk(cx),
+                  { width: stageSlotW }
+                )
+              )
             )
-            .when(d.counts.moves > 0, (x) =>
-              x.child(div().text_color(t.ansi4).child(`⇄${d.counts.moves}`))
+            .when(editable, (rEl) =>
+              rEl.child(
+                actionBtn(
+                  "hunk-review",
+                  cur?.reviewed ? "Reviewed" : "Review",
+                  "check",
+                  cur?.reviewed ? t.ansi6 : t.muted,
+                  "Mark hunk reviewed (v or right-click row)",
+                  (cx) => this.toggleChunkReview(cx),
+                  { active: Boolean(cur?.reviewed), width: reviewSlotW }
+                )
+              )
             )
         )
       )
-      .child(div().flex_1())
-      .when(chunks.length > 0, (el) =>
+      .when(chunks.length === 0 && editable, (el) =>
         el
-          .child(
-            h_flex()
-              .gap(2)
-              .items_center()
-              .child(
-                div()
-                  .id("hunk-prev")
-                  .size(20)
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .rounded(4)
-                  .cursor_pointer()
-                  .text_color(t.muted)
-                  .tooltip("Previous hunk (p)")
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.stepChunk(-1, cx))
-                  .child(svg(`${ICONS}/chevron-left.svg`).size(12).text_color(t.muted))
-              )
-              .child(
-                div()
-                  .px(4)
-                  .text_size(11)
-                  .text_color(t.muted)
-                  .child(`${Math.min(this.activeChunk + 1, chunks.length)}/${chunks.length}`)
-              )
-              .child(
-                div()
-                  .id("hunk-next")
-                  .size(20)
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .rounded(4)
-                  .cursor_pointer()
-                  .text_color(t.muted)
-                  .tooltip("Next hunk (n)")
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.stepChunk(1, cx))
-                  .child(svg(`${ICONS}/chevron-right.svg`).size(12).text_color(t.muted))
-              )
-          )
-          .when(Boolean(cur?.move_info?.target_chunk != null), (mEl) =>
-            mEl.child(
+          .when(!isStaged && (!fileEntry || Boolean(fileEntry.unstaged_part)), (stEl) =>
+            stEl.child(
               actionBtn(
-                "hunk-jump-move",
-                "Move",
-                null,
-                t.ansi6,
-                "Jump to moved counterpart (m)",
-                (cx) => this.jumpToChunk(cur.move_info.target_chunk, cx)
+                "file-stage-toolbar",
+                compactActions ? "Stage" : "Stage File",
+                "stage",
+                t.ansi2,
+                "Stage file to Git index (s / S)",
+                (cx) => this.stageFile(d.path, cx)
               )
             )
           )
-          .when(canMutate && !isStaged && Boolean(cur?.patchable), (sEl) =>
-            sEl
-              .child(
+          .when(
+            isStaged ||
+              (this.scope === "all" &&
+                Boolean(fileEntry?.staged_part) &&
+                !fileEntry?.unstaged_part),
+            (unEl) =>
+              unEl.child(
                 actionBtn(
-                  "hunk-stage",
-                  "Stage",
-                  "stage",
-                  t.ansi2,
-                  "Accept / stage this hunk to Git index (s)",
-                  (cx) => this.stageActiveChunk(cx)
+                  "file-unstage-toolbar",
+                  compactActions ? "Unstage" : "Unstage File",
+                  "unstage",
+                  t.ansi3,
+                  "Unstage file from index (u / U)",
+                  (cx) => this.unstageFile(d.path, cx)
                 )
               )
-              .child(
-                actionBtn(
-                  "hunk-revert",
-                  "Revert",
-                  "revert",
-                  t.ansi1,
-                  "Reject / revert this hunk in working tree (x · reversible via Undo)",
-                  (cx) => this.revertActiveChunk(cx)
-                )
-              )
-          )
-          .when(canMutate && isStaged && Boolean(cur?.patchable), (uEl) =>
-            uEl.child(
-              actionBtn(
-                "hunk-unstage",
-                "Unstage",
-                "unstage",
-                t.ansi3,
-                "Unstage this hunk from index (u)",
-                (cx) => this.unstageActiveChunk(cx)
-              )
-            )
-          )
-          .when(canMutate, (rEl) =>
-            rEl.child(
-              actionBtn(
-                "hunk-review",
-                cur?.reviewed ? "Reviewed" : "Review",
-                "check",
-                cur?.reviewed ? t.ansi2 : t.muted,
-                "Mark hunk reviewed (v or right-click row)",
-                (cx) => this.toggleChunkReview(cx),
-                Boolean(cur?.reviewed)
-              )
-            )
           )
       );
   }
@@ -1571,15 +2773,16 @@ export default class OmniDiffMod extends View {
       return h_flex()
         .id(`scope-${id}`)
         .h(23)
-        .px(7)
-        .gap(4)
+        .px(5.5)
+        .gap(3)
         .flex_none()
         .items_center()
         .rounded(5)
         .cursor_pointer()
+        .whitespace_nowrap()
         .bg(active ? t.selected : "#00000000")
         .text_color(active ? t.foreground : t.muted)
-        .text_size(11)
+        .text_size(10.5)
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => this.switchScope(id, cx))
         .child(label)
@@ -1588,8 +2791,65 @@ export default class OmniDiffMod extends View {
         );
     };
 
+    const hasUnstagedAny = (st?.unstaged?.length ?? 0) > 0;
+    const hasStagedAny = (st?.staged?.length ?? 0) > 0;
     const batchRow =
-      this.scope === "unstaged" && (st?.unstaged?.length ?? 0) > 0
+      this.scope === "all" && (hasUnstagedAny || hasStagedAny)
+        ? h_flex()
+            .px(8)
+            .py(4)
+            .justify_between()
+            .items_center()
+            .gap(4)
+            .border_b(1)
+            .border_color(t.border)
+            .child(div().text_size(10.5).text_color(t.dim).child("Changes"))
+            .child(
+              h_flex()
+                .gap(4)
+                .items_center()
+                .when(hasUnstagedAny, (el) =>
+                  el.child(
+                    div()
+                      .id("batch-stage-all")
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .cursor_pointer()
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10.5)
+                      .text_color(t.ansi2)
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) =>
+                        this.runMutation("Staged all files", "stage-all", [], cx)
+                      )
+                      .child("+ Stage All")
+                  )
+                )
+                .when(hasStagedAny, (el) =>
+                  el.child(
+                    div()
+                      .id("batch-unstage-all")
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .cursor_pointer()
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10.5)
+                      .text_color(t.ansi3)
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) =>
+                        this.runMutation("Unstaged all files", "unstage-all", [], cx)
+                      )
+                      .child("− Unstage All")
+                  )
+                )
+            )
+        : this.scope === "unstaged" && hasUnstagedAny
         ? h_flex()
             .px(8)
             .py(4)
@@ -1614,7 +2874,7 @@ export default class OmniDiffMod extends View {
                 .on_click((_e, cx) => this.runMutation("Staged all files", "stage-all", [], cx))
                 .child("+ Stage All")
             )
-        : this.scope === "staged" && (st?.staged?.length ?? 0) > 0
+        : this.scope === "staged" && hasStagedAny
           ? h_flex()
               .px(8)
               .py(4)
@@ -1643,15 +2903,18 @@ export default class OmniDiffMod extends View {
               )
           : null;
 
+    const sidebarW = this.size.width >= 980 ? 276 : 258;
+    const maxStackedH = Math.max(96, Math.min(200, Math.round(this.size.height * 0.3)));
+
     return v_flex()
       .when(fullHeight, (el) =>
-        el.w(268).flex_none().h_full().border_r(1).border_color(t.border)
+        el.w(sidebarW).flex_none().h_full().border_r(1).border_color(t.border)
       )
       .when(!fullHeight, (el) =>
         el
           .w_full()
           .flex_none()
-          .h(Math.min(210, Math.max(76, files.length * 28 + 44)))
+          .h(Math.min(maxStackedH, Math.max(76, files.length * 28 + 44)))
           .border_b(1)
           .border_color(t.border)
       )
@@ -1731,10 +2994,286 @@ export default class OmniDiffMod extends View {
       );
   }
 
-  renderDiffPane(t) {
+  renderCompactFileBar(t) {
+    const files = this.activeFiles();
+    const stop = (_e, cx) => cx.stop_propagation();
+    const curIdx = this.selectedPath
+      ? files.findIndex((f) => f.path === this.selectedPath)
+      : -1;
+    const curName = this.selectedPath
+      ? this.selectedPath.split("/").pop()
+      : files.length
+        ? "Select file"
+        : "Clean";
+    const scopes = ["all", "unstaged", "staged", "commits"];
+    const scopeLabel =
+      this.scope === "all"
+        ? `All (${this.status?.all?.length ?? 0})`
+        : this.scope === "unstaged"
+          ? `Unstaged (${this.status?.unstaged?.length ?? 0})`
+          : this.scope === "staged"
+            ? `Staged (${this.status?.staged?.length ?? 0})`
+            : "Commits";
+
+    return h_flex()
+      .h(29)
+      .w_full()
+      .flex_none()
+      .px(8)
+      .gap(6)
+      .items_center()
+      .bg(t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        div()
+          .id("compact-scope-cycle")
+          .px(6)
+          .py(1)
+          .flex_none()
+          .rounded(4)
+          .cursor_pointer()
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .text_size(10.5)
+          .whitespace_nowrap()
+          .text_color(t.muted)
+          .tooltip("Cycle scope (All / Unstaged / Staged / Commits)")
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            const next = scopes[(scopes.indexOf(this.scope) + 1) % scopes.length];
+            this.switchScope(next, cx);
+          })
+          .child(scopeLabel)
+      )
+      .when(files.length > 0, (el) =>
+        el
+          .child(
+            div()
+              .id("compact-file-prev")
+              .size(22)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .cursor_pointer()
+              .tooltip("Previous file (k)")
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => this.stepFile(-1, cx))
+              .child(svg(`${ICONS}/chevron-left.svg`).size(12).text_color(t.muted))
+          )
+          .child(
+            div()
+              .id("compact-file-expand")
+              .flex_1()
+              .min_w(0)
+              .cursor_pointer()
+              .truncate()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.foreground)
+              .tooltip(`${this.selectedPath ?? ""} — click to expand file list (b)`)
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => {
+                this.sidebarCollapsed = false;
+                cx.notify();
+              })
+              .child(curName)
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(10.5)
+              .whitespace_nowrap()
+              .text_color(t.dim)
+              .child(`${Math.max(1, curIdx + 1)}/${files.length}`)
+          )
+          .child(
+            div()
+              .id("compact-file-next")
+              .size(22)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .cursor_pointer()
+              .tooltip("Next file (j)")
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => this.stepFile(1, cx))
+              .child(svg(`${ICONS}/chevron-right.svg`).size(12).text_color(t.muted))
+          )
+      )
+      .when(!files.length, (el) =>
+        el.child(div().flex_1().text_size(11).text_color(t.dim).truncate().child(curName))
+      );
+  }
+
+  renderHorizontalScrollbar(metrics, effectiveScrollX, t) {
+    const { paneW, codeViewportW, codeContentW, maxScrollX } = metrics;
+    const font = this.codeFont();
+    const stop = (_e, cx) => cx.stop_propagation();
+    const trackAvail = Math.max(80, paneW - 142);
+    const thumbW = Math.max(
+      34,
+      Math.min(
+        Math.max(38, Math.floor(trackAvail * 0.7)),
+        Math.round((codeViewportW / Math.max(1, codeContentW)) * trackAvail)
+      )
+    );
+    const halfThumb = Math.round(thumbW / 2);
+    const offsetCols = Math.round(effectiveScrollX / CHAR_PX);
+    const overflowCols = Math.max(1, Math.ceil(maxScrollX / CHAR_PX));
+
+    return h_flex()
+      .id("omnidiff-hscroll-bar")
+      .h(20)
+      .w_full()
+      .flex_none()
+      .px(6)
+      .gap(4)
+      .items_center()
+      .bg(t.chrome)
+      .border_t(1)
+      .border_color(t.border)
+      .on_mouse_down("left", stop)
+      .on_scroll_wheel((e, cx) =>
+        this.onDiffScrollWheel(e, maxScrollX, cx, true)
+      )
+      .child(
+        div()
+          .id("hscroll-left")
+          .size(16)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(3)
+          .cursor_pointer()
+          .tooltip("Scroll left (← / h)")
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.handle.focus();
+            this.nudgeScrollX(-180, cx);
+          })
+          .child(svg(`${ICONS}/chevron-left.svg`).size(11).text_color(t.muted))
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .h(16)
+          .flex()
+          .items_center()
+          .child(
+            Slider.new(this.hScrollSlider)
+              .w_full()
+              .child(
+                SliderTrack.new(this.hScrollSlider)
+                  .flex()
+                  .items_center()
+                  .h(16)
+                  .w_full()
+                  .px(halfThumb)
+                  .cursor_pointer()
+                  .child(
+                    SliderIndicator.new(this.hScrollSlider)
+                      .relative()
+                      .w_full()
+                      .h(5)
+                      .rounded(3)
+                      .bg(t.surface)
+                      .range_style((fill) => fill.bg("#00000000"))
+                      .child(
+                        SliderThumb.new(this.hScrollSlider)
+                          .w(thumbW)
+                          .h(8)
+                          .rounded(4)
+                          .bg(t.muted)
+                          .hover((s) => s.bg(t.foreground))
+                          .ml(-halfThumb)
+                          .cursor_pointer()
+                      )
+                  )
+              )
+          )
+      )
+      .child(
+        div()
+          .id("hscroll-right")
+          .size(16)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(3)
+          .cursor_pointer()
+          .tooltip("Scroll right (→ / l)")
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.handle.focus();
+            this.nudgeScrollX(180, cx);
+          })
+          .child(svg(`${ICONS}/chevron-right.svg`).size(11).text_color(t.muted))
+      )
+      .child(
+        div()
+          .id("hscroll-col-reset")
+          .w(52)
+          .flex_none()
+          .font_family(font)
+          .text_size(9.5)
+          .text_right()
+          .whitespace_nowrap()
+          .cursor_pointer()
+          .text_color(offsetCols > 0 ? t.foreground : t.dim)
+          .tooltip(
+            offsetCols > 0
+              ? `Scrolled +${offsetCols} cols — click to reset to start (0)`
+              : `+${overflowCols} more cols to the right — scroll or drag bar`
+          )
+          .on_click((_e, cx) => {
+            this.handle.focus();
+            this.setScrollX(0, maxScrollX, cx);
+          })
+          .child(offsetCols > 0 ? `+${offsetCols}ch` : `→+${overflowCols}ch`)
+      )
+      .child(
+        div()
+          .id("hscroll-wrap-pill")
+          .px(5)
+          .h(15)
+          .flex_none()
+          .flex()
+          .items_center()
+          .rounded(3)
+          .cursor_pointer()
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .text_size(9.5)
+          .whitespace_nowrap()
+          .text_color(t.muted)
+          .tooltip("Soft-wrap long lines instead of horizontal scroll (w)")
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            this.handle.focus();
+            this.toggleWrapLines(cx);
+          })
+          .child("Wrap")
+      );
+  }
+
+  renderDiffPane(t, pal) {
     const d = this.diff;
-    const mode = this.effectiveViewMode();
-    const font = settings().font_family ?? "JetBrains Mono";
+    const metrics = this.diffLayoutMetrics();
+    const { mode, gutterW, maxScrollX } = metrics;
+    const font = this.codeFont();
 
     if (!d) {
       return v_flex()
@@ -1742,108 +3281,107 @@ export default class OmniDiffMod extends View {
         .h_full()
         .min_w(0)
         .min_h(0)
-        .items_center()
-        .justify_center()
-        .gap(8)
-        .p(16)
+        .when(this.sidebarCollapsed, (el) => el.child(this.renderCompactFileBar(t)))
         .child(
-          div()
-            .text_size(12.5)
-            .text_color(t.dim)
+          v_flex()
+            .flex_1()
+            .w_full()
+            .min_h(0)
+            .items_center()
+            .justify_center()
+            .gap(8)
+            .p(16)
             .child(
-              this.error ||
-                (this.loadingDiff
-                  ? "Computing AST diff…"
-                  : this.activeFiles().length
-                    ? "Select a file to inspect"
-                    : "No uncommitted changes")
+              div()
+                .text_size(12.5)
+                .text_color(t.dim)
+                .child(
+                  this.error ||
+                    (this.loadingDiff
+                      ? "Computing AST diff…"
+                      : this.activeFiles().length
+                        ? "Select a file to inspect"
+                        : "No uncommitted changes")
+                )
             )
-        )
-        .when(Boolean(this.status?.root), (el) =>
-          el.child(
-            h_flex()
-              .id("btn-empty-tui-review")
-              .h(28)
-              .px(10)
-              .gap(6)
-              .items_center()
-              .rounded(7)
-              .cursor_pointer()
-              .border_1()
-              .border_color(t.border)
-              .bg(t.surface)
-              .text_size(11.5)
-              .text_color(t.muted)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.openInTui(true, cx))
-              .child(svg(`${ICONS}/terminal.svg`).size(13).text_color(t.muted))
-              .child("Open OmniDiff Git Review TUI")
-          )
+            .when(Boolean(this.status?.root), (el) =>
+              el.child(
+                h_flex()
+                  .id("btn-empty-tui-review")
+                  .h(28)
+                  .px(10)
+                  .gap(6)
+                  .items_center()
+                  .rounded(7)
+                  .cursor_pointer()
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.surface)
+                  .text_size(11.5)
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.openInTui(true, cx))
+                  .child(svg(`${ICONS}/terminal.svg`).size(13).text_color(t.muted))
+                  .child("Open OmniDiff Git Review TUI")
+              )
+            )
         );
     }
 
-    const toolbar = this.renderHunkToolbar(t);
+    const toolbar = this.renderHunkToolbar(t, pal);
     if (d.binary) {
       return v_flex()
         .flex_1()
         .h_full()
         .min_w(0)
         .min_h(0)
+        .when(this.sidebarCollapsed, (el) => el.child(this.renderCompactFileBar(t)))
         .when(Boolean(toolbar), (el) => el.child(toolbar))
         .child(this.renderBinaryView(d, t));
     }
 
-    const rows = mode === "split" ? d.split_rows ?? [] : d.unified_rows ?? [];
-    const minPx =
-      mode === "split"
-        ? 640
-        : Math.max(320, (d.max_unified_chars ?? 60) * 7.2 + 120);
+    const { rows } = this.resolvedRowsAndChunkMap(metrics);
+    const effectiveScrollX = maxScrollX > 0 ? Math.min(this.scrollX, maxScrollX) : 0;
 
     return v_flex()
       .flex_1()
       .h_full()
       .min_w(0)
       .min_h(0)
+      .when(this.sidebarCollapsed, (el) => el.child(this.renderCompactFileBar(t)))
       .when(Boolean(toolbar), (el) => el.child(toolbar))
       .child(
         div()
+          .id("omnidiff-viewport")
           .flex_1()
           .min_h(0)
           .relative()
+          .overflow_hidden()
           .font_family(font)
           .text_size(11.5)
+          .on_scroll_wheel((e, cx) =>
+            this.onDiffScrollWheel(e, maxScrollX, cx, false)
+          )
           .child(
-            div()
-              .id("omnidiff-scroll-x")
-              .size_full()
-              .overflow_x_scrollbar()
-              .child(
-                div()
-                  .w_full()
-                  .min_w(minPx)
-                  .h_full()
-                  .child(
-                    v_virtual_list(
-                      "omnidiff-rows",
-                      rows.length,
-                      ROW_H,
-                      (i) => rows[i]?.key ?? String(i),
-                      (range) =>
-                        rows
-                          .slice(range.start, range.end)
-                          .map((row) =>
-                            mode === "split"
-                              ? this.renderSplitRow(row, t)
-                              : this.renderUnifiedRow(row, t)
-                          )
-                    )
-                      .size_full()
-                      .track_scroll(this.diffScroll)
-                      .on_item_click((key, cx) => this.handleRowClick(key, cx))
-                      .on_item_secondary_click((key, _e, cx) =>
-                        this.handleRowRightClick(key, cx)
-                      )
+            v_virtual_list(
+              "omnidiff-rows",
+              rows.length,
+              ROW_H,
+              (i) => rows[i]?.key ?? String(i),
+              (range) =>
+                rows
+                  .slice(range.start, range.end)
+                  .map((row) =>
+                    mode === "split"
+                      ? this.renderSplitRow(row, t, pal, gutterW, effectiveScrollX)
+                      : this.renderUnifiedRow(row, t, pal, gutterW, effectiveScrollX)
                   )
+            )
+              .size_full()
+              .track_scroll(this.diffScroll)
+              .on_item_click((key, cx) => this.handleRowClick(key, cx))
+              .on_item_secondary_click((key, _e, cx) =>
+                this.handleRowRightClick(key, cx)
               )
           )
           .child(
@@ -1852,13 +3390,17 @@ export default class OmniDiffMod extends View {
               .absolute()
               .inset_0()
           )
+      )
+      .when(!this.wrapLines && maxScrollX > 0, (el) =>
+        el.child(this.renderHorizontalScrollbar(metrics, effectiveScrollX, t))
       );
   }
 
-  renderHeader(t) {
+  renderHeader(t, pal) {
     const overlayId = props()?.overlay;
     const mode = this.effectiveViewMode();
-    const wide = this.isWide();
+    const narrowHeader = this.size.width < 440;
+    const ultraNarrow = this.size.width < 360;
     const undoCount = this.status?.undo_count ?? 0;
     const stop = (_e, cx) => cx.stop_propagation();
 
@@ -1877,7 +3419,10 @@ export default class OmniDiffMod extends View {
         .tooltip(tip)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", stop)
-        .on_click((_e, cx) => onClick(cx))
+        .on_click((_e, cx) => {
+          this.handle.focus();
+          onClick(cx);
+        })
         .child(
           svg(`${ICONS}/${icon}.svg`)
             .size(13.5)
@@ -1887,14 +3432,17 @@ export default class OmniDiffMod extends View {
     return h_flex()
       .h(40)
       .flex_none()
-      .px(12)
-      .gap(6)
+      .px(narrowHeader ? 9 : 12)
+      .gap(narrowHeader ? 4 : 6)
       .items_center()
+      .overflow_hidden()
       .border_b(1)
       .border_color(t.border)
       .bg(t.chrome)
       .child(svg(`${ICONS}/omnidiff.svg`).size(15).text_color(t.accent))
-      .child(div().font_semibold().child("OmniDiff"))
+      .when(!ultraNarrow, (el) =>
+        el.child(div().flex_none().font_semibold().whitespace_nowrap().child("OmniDiff"))
+      )
       .when(Boolean(this.status?.branch), (el) =>
         el.child(
           div()
@@ -1906,30 +3454,32 @@ export default class OmniDiffMod extends View {
             .text_size(10.5)
             .text_color(t.muted)
             .truncate()
-            .max_w(130)
+            .max_w(narrowHeader ? 84 : 140)
             .child(this.status.branch)
         )
       )
       .when(!this.status?.omnidiff_bin && Boolean(this.status), (el) =>
         el.child(
           div()
+            .flex_none()
             .px(5)
             .py(1)
             .rounded(4)
-            .bg(withAlpha(t.ansi3, "24"))
+            .bg(pal.fallbackBg)
             .text_size(10)
             .text_color(t.ansi3)
             .child("fallback")
         )
       )
-      .child(div().flex_1())
+      .child(div().flex_1().min_w(0))
       .when(undoCount > 0, (el) =>
         el.child(
           h_flex()
             .id("btn-undo")
             .h(24)
-            .px(7)
+            .px(narrowHeader ? 6 : 7)
             .gap(4)
+            .flex_none()
             .items_center()
             .rounded(5)
             .cursor_pointer()
@@ -1937,22 +3487,27 @@ export default class OmniDiffMod extends View {
             .border_1()
             .border_color(t.border)
             .text_size(11)
+            .whitespace_nowrap()
             .text_color(t.foreground)
             .tooltip(
               `Undo: ${this.status?.undo_top?.label ?? "last discard"} (z)`
             )
             .hover((s) => s.bg(t.hover))
             .on_mouse_down("left", stop)
-            .on_click((_e, cx) => this.undoLast(cx))
+            .on_click((_e, cx) => {
+              this.handle.focus();
+              this.undoLast(cx);
+            })
             .child(svg(`${ICONS}/undo.svg`).size(12).text_color(t.foreground))
-            .child(`Undo (${undoCount})`)
+            .child(narrowHeader ? String(undoCount) : `Undo (${undoCount})`)
         )
       )
       .child(
         div()
           .id("btn-preset")
           .h(24)
-          .px(7)
+          .px(narrowHeader ? 6 : 7)
+          .flex_none()
           .flex()
           .items_center()
           .rounded(5)
@@ -1961,18 +3516,37 @@ export default class OmniDiffMod extends View {
           .border_1()
           .border_color(t.border)
           .text_size(10.5)
+          .whitespace_nowrap()
           .text_color(t.muted)
           .tooltip("Cycle OmniDiff render preset (Default / Minimal / Full)")
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop)
-          .on_click((_e, cx) => this.cyclePreset(cx))
+          .on_click((_e, cx) => {
+            this.handle.focus();
+            this.cyclePreset(cx);
+          })
           .child(
             this.preset === "minimal"
-              ? "Minimal"
+              ? narrowHeader
+                ? "Min"
+                : "Minimal"
               : this.preset === "full"
                 ? "Full"
-                : "Auto preset"
+                : narrowHeader
+                  ? "Auto"
+                  : "Auto preset"
           )
+      )
+      .child(
+        iconBtn(
+          "btn-wrap-lines",
+          "wrap",
+          this.wrapLines
+            ? "Soft line wrap enabled — click for horizontal scroll (w)"
+            : "Soft-wrap long lines to fit pane width (w)",
+          (cx) => this.toggleWrapLines(cx),
+          this.wrapLines
+        )
       )
       .child(
         iconBtn(
@@ -1983,17 +3557,16 @@ export default class OmniDiffMod extends View {
           mode === "split"
         )
       )
-      .when(wide, (el) =>
-        el.child(
-          iconBtn(
-            "btn-toggle-files",
-            this.sidebarCollapsed ? "chevron-right" : "chevron-left",
-            this.sidebarCollapsed ? "Show file list" : "Collapse file list",
-            (cx) => {
-              this.sidebarCollapsed = !this.sidebarCollapsed;
-              cx.notify();
-            }
-          )
+      .child(
+        iconBtn(
+          "btn-toggle-files",
+          this.sidebarCollapsed ? "chevron-right" : "chevron-left",
+          this.sidebarCollapsed ? "Show file list (b)" : "Collapse file list (b)",
+          (cx) => {
+            this.sidebarCollapsed = !this.sidebarCollapsed;
+            cx.notify();
+          },
+          !this.sidebarCollapsed
         )
       )
       .child(
@@ -2114,6 +3687,7 @@ export default class OmniDiffMod extends View {
     }
 
     const t = theme();
+    const pal = buildPalette(t);
     const wide = this.isWide();
 
     return v_flex()
@@ -2138,7 +3712,7 @@ export default class OmniDiffMod extends View {
         }
       })
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
-      .child(this.renderHeader(t))
+      .child(this.renderHeader(t, pal))
       .child(
         (wide ? h_flex().items_stretch() : v_flex())
           .id("omnidiff-body")
@@ -2146,10 +3720,10 @@ export default class OmniDiffMod extends View {
           .min_w(0)
           .min_h(0)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .when(!wide || !this.sidebarCollapsed, (el) =>
+          .when(!this.sidebarCollapsed, (el) =>
             el.child(this.renderSidebarOrList(t, wide))
           )
-          .child(this.renderDiffPane(t))
+          .child(this.renderDiffPane(t, pal))
       )
       .when(this.scope !== "commits", (el) => el.child(this.renderFooter(t)));
   }
