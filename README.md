@@ -6,7 +6,7 @@
 
 An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[Herdr](https://herdr.dev)**, powered by **[`ivankovic/omnidiff`](https://github.com/ivankovic/omnidiff)** and a native Rust backend (`herdr-omnidiff`).
 
-`herdr-omnidiff` replaces Herdr's default line-based `changes` panel inside a cloned personal layout (`main-omnidiff`) and binds **`cmd-shift-g`** to a wide (`94% × 90%`) Side-by-Side review window over any layout—combining Tree-sitter structural token diffs, moved-code cross-jumping, picture/archive diff cards, 0ms optimistic hunk staging, an Undo journal, and live Herdr theme synchronization.
+`herdr-omnidiff` replaces Herdr's default line-based `changes` panel inside a cloned personal layout (`main-omnidiff`) and binds **`cmd-shift-g`** to a wide (`94% × 90%`) Side-by-Side review window over any layout—combining Tree-sitter structural token diffs, inline line-marking + direct AI agent prompts, moved-code cross-jumping, picture/archive diff cards, 0ms optimistic hunk staging, an Undo journal, and live Herdr theme synchronization.
 
 ![OmniDiff Preview](preview.png)
 
@@ -24,7 +24,11 @@ An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[H
   - **1-Click Interactive TUI (`t`)**: Opens [`omnidiff`](https://github.com/ivankovic/omnidiff) directly in a split Herdr terminal pane or tab (including Kitty terminal graphics image diff modes).
 - **Automatic Pure-Rust Fallback**: Falls back transparently to built-in [`similar`](https://crates.io/crates/similar) Patience line + intra-line diffing when `omnidiff` is not installed or when a generated/minified file exceeds `omnidiff`'s residual cap.
 
-### Fast Hunk Acceptance, Rejection & Agent Review
+### Fast Hunk Acceptance, Rejection & Direct AI Code Review
+- **Mark Lines & Ask AI Directly (`Click` / `Shift+Click` / `a`)**:
+  - **Single-Line, Line-Range, or Whole-Hunk Targeting**: Click any diff row to mark a line, `Shift+Click` another row to mark a contiguous range (aware of `Before` vs `After` columns in Side-by-Side Split view), or press `a` / `c` to target the active hunk.
+  - **Live Herdr Agent Delivery**: Automatically discovers running AI coding agents in your active Herdr space (`agents()`) and sends a structured diff snippet + exact `path:start-end` coordinates via `hc send` (never force-sending past `blocked` permission prompts), or launches a new agent tab (`tab.new`) if none is running.
+  - **PR-Style Batch Review Queue (`+ Queue` / `Shift+Enter`)**: Queue review comments across multiple line ranges and files, then send the entire batch to your agent in one structured prompt.
 - **0ms Optimistic Hunk Stage / Unstage (`s` / `u`)**: Stages or unstages individual hunks directly in the Git index (`git hash-object` + `git update-index` with Patience + `git merge-file` 3-way index mapping) across `All`, `Unstaged`, and `Staged` scopes—handling adjacent hunks, partially staged files, untracked files, renames, and deletions cleanly.
 - **Safe Working-Tree Hunk Revert & Undo Journal (`x` / `z`)**: Reverts individual hunks or discards whole files with SHA-256 optimistic concurrency checks so concurrent AI agent edits are never clobbered, backed by a persistent **25-entry Undo stack**.
 - **Content-Hashed Review Checkmarks (`v` / Right-Click)**: Mark hunks or files `✓ Reviewed`; if an agent modifies that hunk again later, its signature changes and the checkmark automatically clears.
@@ -126,6 +130,8 @@ Switches Herdr back to your previous layout (or `main`), removes `~/.config/herd
 | `n` / `p` or `]` / `[` (or `Alt+↓` / `Alt+↑`) | Next / previous hunk (pinned `< 1/N >` stepper) |
 | `s` / `S` | Stage active hunk / Stage entire file |
 | `u` / `U` | Unstage active hunk / Unstage entire file |
+| **Click diff row** / `Shift` + **Click** | Mark single line / mark contiguous line range & open Ask AI composer |
+| `a` or `c` | Open **Ask AI** prompt bar for marked line(s) or active hunk (`Enter` = send, `Shift+Enter` = queue) |
 | `x` | Revert active hunk in working tree (saved to Undo journal) |
 | `z` | Undo most recent hunk revert or file discard (up to 25 snapshots) |
 | `v` or **Right-Click row** | Toggle `✓ Reviewed` on active hunk |
@@ -137,18 +143,18 @@ Switches Herdr back to your previous layout (or `main`), removes `~/.config/herd
 | `b` | Collapse / expand file list sidebar |
 | `t` | Open current file or repo review in interactive `omnidiff` TUI |
 | `r` | Refresh Git status |
-| `Esc` | Blur commit message input, or close floating OmniDiff window |
+| `Esc` | Close Ask AI bar, clear marked lines, blur commit input, or close floating OmniDiff window |
 
 ---
 
 ## Files & Privacy
 
-`herdr-omnidiff` runs **100% locally** and makes **zero network requests**.
+`herdr-omnidiff` runs **100% locally** and makes **zero network requests** (AI review prompts are delivered locally via `hc send` or `tab.new` to the coding agent you run inside Herdr).
 
 | Path | Purpose |
 | --- | --- |
 | `~/.local/bin/herdr-omnidiff` | Native Rust diff/staging CLI backend |
-| `~/.config/herdr-app/mods/omnidiff/` | GPUI mod (`main.js`, `mod.json`, 14 vector icons) |
+| `~/.config/herdr-app/mods/omnidiff/` | GPUI mod (`main.js`, `mod.json`, 15 vector icons) |
 | `~/.config/herdr-app/layouts/main-omnidiff.json` | Personal cloned layout routing the `changes` panel to `omnidiff` |
 | `~/.config/herdr-app/data/omnidiff/` | Mod-private review state, 25-entry Undo journal, AST diff cache, and generated `tui-config.toml` |
 

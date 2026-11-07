@@ -17,8 +17,11 @@ import {
 import {
   spaces,
   panes,
+  agents,
   focused,
   exec,
+  hc,
+  knownAgents,
   watchFolder,
   theme,
   settings,
@@ -114,30 +117,93 @@ export function mixHex(baseHex, tintHex, weight) {
   return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${bl.toString(16).padStart(2, "0")}`;
 }
 
+function contrastInk(hex) {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return "#ffffff";
+  const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  return lum > 152 ? "#0d111a" : "#ffffff";
+}
+
+export function parseChunkHeaderText(text) {
+  const raw = String(text ?? "");
+  const sepIdx = raw.indexOf(" · ");
+  const hunkLabel = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : raw.trim();
+  const rangeLabel = sepIdx >= 0 ? raw.slice(sepIdx + 3).trim() : "";
+  const m = rangeLabel.match(/^@@\s*-(\d+),(\d+)\s+\+(\d+),(\d+)\s*@@$/);
+  if (!m) {
+    return {
+      hunkLabel,
+      rangeLabel,
+      beforeRange: "",
+      afterRange: "",
+      delLines: 0,
+      addLines: 0,
+    };
+  }
+  return {
+    hunkLabel,
+    rangeLabel,
+    beforeRange: `@@ -${m[1]},${m[2]} @@`,
+    afterRange: `@@ +${m[3]},${m[4]} @@`,
+    delLines: Number(m[2]) || 0,
+    addLines: Number(m[4]) || 0,
+  };
+}
+
 const NOISE_DIR_RE =
   /(?:^|\/)(?:target|node_modules|\.build|DerivedData|\.DerivedData|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.next|\.turbo|\.gradle)(?:\/|$)/;
 
 export function buildPalette(t, isDark = true) {
   const bg = t.background || (isDark ? "#1a1b26" : "#f5f5f7");
   const surface = t.surface || bg;
-  const chrome = t.chrome || bg;
   const accent = t.accent || t.ansi4 || "#7aa2f7";
   // Blend terminal green (often warm lime) slightly toward theme cyan for crisp IDE diff-emerald
   const addAccent = mixHex(t.ansi2 || "#9ece6a", t.ansi6 || accent, isDark ? 0.34 : 0.16);
   const delAccent = toHex6(t.ansi1, "#f7768e");
   const moveAccent = toHex6(t.ansi5 || accent, "#bb9af7");
   const updAccent = toHex6(accent, "#7aa2f7");
+  const askAccent = toHex6(t.ansi6 || accent, "#7dcfff");
 
   const segI = mixHex(bg, addAccent, isDark ? 0.32 : 0.28);
   const segD = mixHex(bg, delAccent, isDark ? 0.30 : 0.26);
   const segU = mixHex(bg, updAccent, isDark ? 0.30 : 0.24);
   const segM = mixHex(bg, moveAccent, isDark ? 0.25 : 0.20);
 
+  // Guarantee elevated luminance + accent tint for hunk headers even when raised/chrome ~= bg
+  const raisedBase = mixHex(
+    mixHex(bg, t.raised || surface, 0.50),
+    isDark ? "#ffffff" : "#000000",
+    isDark ? 0.05 : 0.03
+  );
+  const chunkBg = mixHex(raisedBase, accent, isDark ? 0.17 : 0.13);
+  const chunkActiveBg = mixHex(raisedBase, accent, isDark ? 0.29 : 0.23);
+  const chunkHoverBg = mixHex(raisedBase, accent, isDark ? 0.23 : 0.18);
+  const chunkBorder = mixHex(t.border || bg, accent, isDark ? 0.44 : 0.38);
+  const chunkActiveBorder = mixHex(t.border || bg, accent, isDark ? 0.80 : 0.72);
+  const chunkEndBorder = mixHex(t.border || bg, accent, isDark ? 0.34 : 0.28);
+  const chunkActiveEndBorder = mixHex(t.border || bg, accent, isDark ? 0.65 : 0.56);
+  const chunkRail = mixHex(bg, accent, isDark ? 0.52 : 0.46);
+  const chunkActiveRail = updAccent;
+  const chunkActiveInk = toHex6(t.accent_foreground, contrastInk(updAccent));
+  const chunkBadgeBg = mixHex(chunkBg, accent, isDark ? 0.22 : 0.16);
+  const chunkBadgeText = toHex6(t.foreground, isDark ? "#e0e6ff" : "#1a1b26");
+  const chunkRangeText = mixHex(
+    toHex6(t.foreground, isDark ? "#c0caf5" : "#1f2335"),
+    askAccent,
+    isDark ? 0.42 : 0.34
+  );
+  const chunkScopeBg = mixHex(chunkBg, isDark ? "#000000" : "#ffffff", isDark ? 0.26 : 0.45);
+
   return {
     addText: addAccent,
     delText: delAccent,
     moveText: moveAccent,
     updText: updAccent,
+    askText: askAccent,
+    askBg: mixHex(surface, askAccent, isDark ? 0.20 : 0.15),
+    askRowBg: mixHex(bg, askAccent, isDark ? 0.18 : 0.14),
+    queuedRowBg: mixHex(bg, moveAccent, isDark ? 0.13 : 0.10),
+    queuedBadgeBg: mixHex(surface, moveAccent, isDark ? 0.22 : 0.16),
     segI,
     segD,
     segU,
@@ -146,10 +212,23 @@ export function buildPalette(t, isDark = true) {
     rowD: mixHex(bg, delAccent, isDark ? 0.12 : 0.11),
     rowU: mixHex(bg, updAccent, isDark ? 0.12 : 0.11),
     rowM: mixHex(bg, moveAccent, isDark ? 0.11 : 0.10),
-    emptySplit: mixHex(bg, chrome, 0.65),
-    chunkBg: mixHex(bg, chrome, 0.55),
-    chunkActiveBg: mixHex(bg, accent, isDark ? 0.16 : 0.14),
-    foldBg: mixHex(bg, chrome, 0.80),
+    emptySplit: mixHex(bg, "#000000", isDark ? 0.22 : 0.055),
+    chunkBg,
+    chunkActiveBg,
+    chunkHoverBg,
+    chunkBorder,
+    chunkActiveBorder,
+    chunkEndBorder,
+    chunkActiveEndBorder,
+    chunkRail,
+    chunkActiveRail,
+    chunkActiveInk,
+    chunkBadgeBg,
+    chunkBadgeText,
+    chunkRangeText,
+    chunkScopeBg,
+    foldBg: mixHex(bg, "#000000", isDark ? 0.24 : 0.045),
+    foldRule: mixHex(t.border || bg, t.muted || accent, isDark ? 0.22 : 0.18),
     stagedBg: mixHex(surface, addAccent, 0.22),
     reviewedBg: mixHex(surface, t.ansi6 || accent, 0.22),
     summaryBg: mixHex(surface, accent, 0.20),
@@ -636,6 +715,340 @@ export function buildWrappedSplitRows(rows, maxCols) {
   return { rows: out, chunkRows };
 }
 
+const MAX_SNIPPET_LINES = 80;
+
+export function normalizeRowKey(key) {
+  return String(key || "").replace(/:w\d+$/, "");
+}
+
+function segsToPlainText(segs) {
+  if (!Array.isArray(segs)) return "";
+  let s = "";
+  for (let i = 0; i < segs.length; i++) s += segs[i].t || "";
+  return s;
+}
+
+function diffRowPrefix(marker, rowBg) {
+  if (marker === "+" || rowBg === "i") return "+";
+  if (marker === "-" || rowBg === "d") return "-";
+  if (marker === "~" || marker === "⇄") {
+    return rowBg === "d" ? "-" : rowBg === "i" ? "+" : "~";
+  }
+  return " ";
+}
+
+function capSnippetLines(lines) {
+  if (lines.length <= MAX_SNIPPET_LINES) return lines.join("\n");
+  const rest = lines.length - MAX_SNIPPET_LINES;
+  return [...lines.slice(0, MAX_SNIPPET_LINES), `  ... (${rest} more lines)`].join("\n");
+}
+
+function programIcon(prog, size, color) {
+  if (!prog?.icon) return null;
+  return prog.tint
+    ? svg(prog.icon).size(size).flex_none().text_color(color)
+    : image(prog.icon).w(size).h(size).flex_none();
+}
+
+export function resolveSelectionDetails(
+  diff,
+  mode,
+  startIdx,
+  endIdx,
+  side = "both",
+  anchorIdx = null
+) {
+  if (!diff || diff.binary) return null;
+  const rawRows = mode === "split" ? diff.split_rows ?? [] : diff.unified_rows ?? [];
+  if (!rawRows.length) return null;
+
+  const lo = Math.max(0, Math.min(startIdx, endIdx, rawRows.length - 1));
+  const hi = Math.max(0, Math.min(Math.max(startIdx, endIdx), rawRows.length - 1));
+  const codeRows = [];
+  for (let i = lo; i <= hi; i++) {
+    const r = rawRows[i];
+    if (r && (r.kind === "line" || r.kind === "pair")) codeRows.push(r);
+  }
+  if (!codeRows.length) return null;
+
+  let effectiveSide = mode === "split" ? side || "both" : "both";
+  if (mode === "split" && effectiveSide === "before") {
+    if (!codeRows.some((r) => r.left && !r.left.pad && r.left.line_no != null)) {
+      effectiveSide = "both";
+    }
+  } else if (mode === "split" && effectiveSide === "after") {
+    if (!codeRows.some((r) => r.right && !r.right.pad && r.right.line_no != null)) {
+      effectiveSide = "both";
+    }
+  }
+
+  const oldNos = [];
+  const newNos = [];
+  const snippetLines = [];
+  let chunkIdx = null;
+
+  if (mode === "split") {
+    if (effectiveSide === "before") {
+      for (const r of codeRows) {
+        if (chunkIdx == null && r.chunk_idx != null) chunkIdx = r.chunk_idx;
+        const l = r.left && !r.left.pad ? r.left : null;
+        if (!l) continue;
+        if (l.line_no != null) oldNos.push(l.line_no);
+        const pfx = diffRowPrefix(l.marker, l.row_bg);
+        snippetLines.push(`${pfx} ${String(l.line_no ?? "").padStart(4, " ")} | ${segsToPlainText(l.segs)}`);
+      }
+    } else if (effectiveSide === "after") {
+      for (const r of codeRows) {
+        if (chunkIdx == null && r.chunk_idx != null) chunkIdx = r.chunk_idx;
+        const ri = r.right && !r.right.pad ? r.right : null;
+        if (!ri) continue;
+        if (ri.line_no != null) newNos.push(ri.line_no);
+        const pfx = diffRowPrefix(ri.marker, ri.row_bg);
+        snippetLines.push(`${pfx} ${String(ri.line_no ?? "").padStart(4, " ")} | ${segsToPlainText(ri.segs)}`);
+      }
+    } else {
+      let pendingBefore = [];
+      let pendingAfter = [];
+      const flush = () => {
+        if (pendingBefore.length) {
+          snippetLines.push(...pendingBefore);
+          pendingBefore = [];
+        }
+        if (pendingAfter.length) {
+          snippetLines.push(...pendingAfter);
+          pendingAfter = [];
+        }
+      };
+      for (const r of codeRows) {
+        if (chunkIdx == null && r.chunk_idx != null) chunkIdx = r.chunk_idx;
+        const l = r.left && !r.left.pad ? r.left : null;
+        const ri = r.right && !r.right.pad ? r.right : null;
+        if (l?.line_no != null) oldNos.push(l.line_no);
+        if (ri?.line_no != null) newNos.push(ri.line_no);
+
+        if (l && ri && l.marker === " " && ri.marker === " " && !l.row_bg && !ri.row_bg) {
+          flush();
+          snippetLines.push(`  ${String(ri.line_no).padStart(4, " ")} | ${segsToPlainText(ri.segs)}`);
+        } else {
+          if (l) {
+            const p = diffRowPrefix(l.marker, l.row_bg);
+            pendingBefore.push(
+              `${p === " " ? "-" : p} ${String(l.line_no ?? "").padStart(4, " ")} | ${segsToPlainText(l.segs)}`
+            );
+          }
+          if (ri) {
+            const p = diffRowPrefix(ri.marker, ri.row_bg);
+            pendingAfter.push(
+              `${p === " " ? "+" : p} ${String(ri.line_no ?? "").padStart(4, " ")} | ${segsToPlainText(ri.segs)}`
+            );
+          }
+        }
+      }
+      flush();
+    }
+  } else {
+    for (const r of codeRows) {
+      if (chunkIdx == null && r.chunk_idx != null) chunkIdx = r.chunk_idx;
+      if (r.old_no != null) oldNos.push(r.old_no);
+      if (r.new_no != null) newNos.push(r.new_no);
+      const pfx = diffRowPrefix(r.marker, r.row_bg);
+      const ln = r.new_no ?? r.old_no ?? "";
+      snippetLines.push(`${pfx} ${String(ln).padStart(4, " ")} | ${segsToPlainText(r.segs)}`);
+    }
+  }
+
+  const minNew = newNos.length ? Math.min(...newNos) : null;
+  const maxNew = newNos.length ? Math.max(...newNos) : null;
+  const minOld = oldNos.length ? Math.min(...oldNos) : null;
+  const maxOld = oldNos.length ? Math.max(...oldNos) : null;
+
+  const unifiedKeys = new Set();
+  const splitKeys = new Set();
+  for (const r of codeRows) {
+    if (mode === "split") splitKeys.add(r.key);
+    else unifiedKeys.add(r.key);
+  }
+  if (mode === "split") {
+    for (const u of diff.unified_rows ?? []) {
+      if (u.kind !== "line") continue;
+      const matchNew =
+        effectiveSide !== "before" &&
+        minNew != null &&
+        u.new_no != null &&
+        u.new_no >= minNew &&
+        u.new_no <= maxNew;
+      const matchOld =
+        effectiveSide !== "after" &&
+        minOld != null &&
+        u.old_no != null &&
+        u.old_no >= minOld &&
+        u.old_no <= maxOld &&
+        (effectiveSide === "before" || u.new_no == null);
+      if (matchNew || matchOld) unifiedKeys.add(u.key);
+    }
+  } else {
+    for (const s of diff.split_rows ?? []) {
+      if (s.kind !== "pair") continue;
+      const rNo = s.right && !s.right.pad ? s.right.line_no : null;
+      const lNo = s.left && !s.left.pad ? s.left.line_no : null;
+      const matchNew = minNew != null && rNo != null && rNo >= minNew && rNo <= maxNew;
+      const matchOld =
+        minOld != null && lNo != null && lNo >= minOld && lNo <= maxOld && rNo == null;
+      if (matchNew || matchOld) splitKeys.add(s.key);
+    }
+  }
+
+  const chunk = chunkIdx != null ? diff.chunks?.[chunkIdx] ?? null : null;
+  const breadcrumb = chunk?.breadcrumb ?? null;
+  const fileName = diff.path.split("/").pop();
+  let shortLabel = "lines";
+  let shortRef = fileName;
+  let lineSpec = diff.path;
+
+  if (minNew != null && effectiveSide !== "before") {
+    const rangeStr = minNew === maxNew ? `${minNew}` : `${minNew}-${maxNew}`;
+    const uiRange = minNew === maxNew ? `L${minNew}` : `L${minNew}–${maxNew}`;
+    shortLabel = uiRange;
+    shortRef = `${fileName}:${uiRange}`;
+    lineSpec = `${diff.path}:${rangeStr}`;
+  } else if (minOld != null) {
+    const rangeStr = minOld === maxOld ? `${minOld}` : `${minOld}-${maxOld}`;
+    const uiRange = minOld === maxOld ? `L${minOld}` : `L${minOld}–${maxOld}`;
+    const nearCur = chunk ? Math.max(1, (chunk.a_start ?? 0) + 1) : null;
+    shortLabel = `${uiRange} (before)`;
+    shortRef = `${fileName}:${uiRange} (before)`;
+    lineSpec =
+      nearCur != null
+        ? `${diff.path} (before L${rangeStr}, near current L${nearCur})`
+        : `${diff.path} (before L${rangeStr})`;
+  }
+
+  return {
+    kind: "lines",
+    path: diff.path,
+    mode,
+    side: effectiveSide,
+    startIdx: lo,
+    endIdx: hi,
+    anchorIdx: anchorIdx ?? lo,
+    chunkIdx,
+    breadcrumb,
+    shortLabel,
+    shortRef,
+    lineSpec,
+    snippet: capSnippetLines(snippetLines),
+    unifiedKeys,
+    splitKeys,
+  };
+}
+
+export function resolveActiveChunkTarget(diff, activeChunk = 0) {
+  if (!diff) return null;
+  const fileName = diff.path.split("/").pop();
+  const chunks = diff.chunks ?? [];
+
+  if (!diff.binary && chunks.length > 0) {
+    const idx = Math.max(0, Math.min(activeChunk, chunks.length - 1));
+    const c = chunks[idx];
+    const snippetLines = [];
+    const unifiedKeys = new Set();
+    const splitKeys = new Set();
+
+    for (const r of diff.unified_rows ?? []) {
+      if (r.kind === "line" && r.chunk_idx === idx) {
+        unifiedKeys.add(r.key);
+        const pfx = diffRowPrefix(r.marker, r.row_bg);
+        const ln = r.new_no ?? r.old_no ?? "";
+        snippetLines.push(`${pfx} ${String(ln).padStart(4, " ")} | ${segsToPlainText(r.segs)}`);
+      }
+    }
+    for (const s of diff.split_rows ?? []) {
+      if (s.kind === "pair" && s.chunk_idx === idx) {
+        splitKeys.add(s.key);
+      }
+    }
+
+    let lineSpec = diff.path;
+    let shortRef = `${fileName} · Hunk ${idx + 1}/${chunks.length}`;
+    if (c.a_end > c.a_start) {
+      const s = c.a_start + 1;
+      const e = c.a_end;
+      lineSpec = s === e ? `${diff.path}:${s}` : `${diff.path}:${s}-${e}`;
+      shortRef = `${fileName}:${s === e ? `L${s}` : `L${s}–${e}`} (Hunk ${idx + 1}/${chunks.length})`;
+    } else if (c.b_end > c.b_start) {
+      const s = c.b_start + 1;
+      const e = c.b_end;
+      const nearCur = Math.max(1, (c.a_start ?? 0) + 1);
+      lineSpec = `${diff.path} (deleted before L${s === e ? s : `${s}-${e}`}, near current L${nearCur})`;
+    }
+
+    return {
+      kind: "chunk",
+      path: diff.path,
+      side: "both",
+      chunkIdx: idx,
+      breadcrumb: c.breadcrumb ?? null,
+      shortLabel: `Hunk ${idx + 1}/${chunks.length}`,
+      shortRef,
+      lineSpec,
+      snippet: capSnippetLines(snippetLines),
+      unifiedKeys,
+      splitKeys,
+    };
+  }
+
+  return {
+    kind: "file",
+    path: diff.path,
+    side: "both",
+    chunkIdx: null,
+    breadcrumb: null,
+    shortLabel: "File",
+    shortRef: fileName,
+    lineSpec: diff.path,
+    snippet: "",
+    unifiedKeys: new Set(),
+    splitKeys: new Set(),
+  };
+}
+
+export function formatAiReviewPrompt(items, meta = {}) {
+  if (!Array.isArray(items) || items.length === 0) return "";
+  const { scope = "all", commitHash = null } = meta;
+  const scopeDesc = (it) => {
+    const s = it.scope ?? scope;
+    const ch = it.commitHash ?? commitHash;
+    if (s === "commits" || s === "commit") {
+      return ch ? `commit ${String(ch).slice(0, 7)}` : "commit diff";
+    }
+    if (s === "staged") return "staged diff";
+    if (s === "unstaged") return "unstaged diff";
+    return "working-tree diff";
+  };
+
+  if (items.length === 1) {
+    const it = items[0];
+    const ctx = [scopeDesc(it)];
+    if (it.breadcrumb) ctx.push(`@ ${it.breadcrumb}`);
+    const out = [`Review request on \`${it.lineSpec}\` (${ctx.join(", ")}):`];
+    if (it.snippet) out.push("```diff", it.snippet, "```");
+    out.push(it.note);
+    return out.join("\n");
+  }
+
+  const out = [
+    `Please address the following ${items.length} code review comments in this repository:`,
+  ];
+  items.forEach((it, idx) => {
+    const ctx = [scopeDesc(it)];
+    if (it.breadcrumb) ctx.push(`@ ${it.breadcrumb}`);
+    out.push("", `### ${idx + 1}. \`${it.lineSpec}\` (${ctx.join(", ")})`);
+    if (it.snippet) out.push("```diff", it.snippet, "```");
+    out.push(`Instruction: ${it.note}`);
+  });
+  return out.join("\n");
+}
+
 export default class OmniDiffMod extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
@@ -675,6 +1088,19 @@ export default class OmniDiffMod extends View {
     this.activeChunk = 0;
     this.expandedFolds = new Set();
 
+    this.lineSelection = null;
+    this.lastViewportMouse = null;
+    this.askOpen = false;
+    this.askTyping = false;
+    this.askSending = false;
+    this.askMessage = "";
+    this.aiQueue = [];
+    this.aiQueueSeq = 0;
+    this.preferredAgent = null;
+    this.knownAgentLaunchers = [];
+    this.knownAgentsMachineKey = null;
+    this.loadingKnownAgents = false;
+
     this.loadingStatus = false;
     this.loadingDiff = false;
     this.busy = false;
@@ -707,6 +1133,30 @@ export default class OmniDiffMod extends View {
     });
     this.commitInput.on("blur", (_e, cx) => {
       this.typing = false;
+      cx.notify();
+    });
+
+    this.askInput = InputState.new({
+      placeholder: "Ask AI about marked lines or hunk… (Enter = send, Shift+Enter = queue)",
+    });
+    this.askInput.on("change", (_e, cx) => {
+      const prev = Boolean(this.askMessage.trim());
+      this.askMessage = this.askInput.value();
+      if (prev !== Boolean(this.askMessage.trim())) cx.notify();
+    });
+    this.askInput.on("submit", (ev, cx) => {
+      if (ev?.shift) {
+        this.enqueueAiPrompt(cx);
+      } else {
+        this.sendAiPrompt(cx, Boolean(ev?.secondary));
+      }
+    });
+    this.askInput.on("focus", (_e, cx) => {
+      this.askTyping = true;
+      cx.notify();
+    });
+    this.askInput.on("blur", (_e, cx) => {
+      this.askTyping = false;
       cx.notify();
     });
 
@@ -786,6 +1236,8 @@ export default class OmniDiffMod extends View {
           this.cycleViewMode(cx);
         } else if (cmd === "toggle_wrap") {
           this.toggleWrapLines(cx);
+        } else if (cmd === "ask_ai") {
+          this.openAskComposer(cx);
         } else if (cmd === "close") {
           const oid = props()?.overlay;
           if (oid) closeOverlay(oid);
@@ -898,8 +1350,8 @@ export default class OmniDiffMod extends View {
     }
 
     if (mode === "split") {
-      const colW = Math.floor(Math.max(220, paneW - 3) / 2);
-      const stickyW = gutterW + 15;
+      const colW = Math.floor(Math.max(220, paneW - 1) / 2);
+      const stickyW = gutterW + 18;
       const codeViewportW = Math.max(80, colW - stickyW);
       const maxChars = d.max_split_chars ?? 40;
       const codeContentW = Math.max(codeViewportW, Math.ceil(maxChars * CHAR_PX) + 44);
@@ -908,7 +1360,7 @@ export default class OmniDiffMod extends View {
       return { mode, paneW, gutterW, codeViewportW, codeContentW, maxScrollX, wrapCols };
     }
 
-    const stickyW = gutterW * 2 + 17;
+    const stickyW = gutterW * 2 + 18;
     const codeViewportW = Math.max(100, paneW - stickyW);
     const maxChars = d.max_unified_chars ?? 60;
     const codeContentW = Math.max(codeViewportW, Math.ceil(maxChars * CHAR_PX) + 44);
@@ -1107,6 +1559,12 @@ export default class OmniDiffMod extends View {
       this.selectedCommit = null;
       this.commitFiles = [];
       this.expandedFolds.clear();
+      this.lineSelection = null;
+      this.aiQueue = [];
+      this.askOpen = false;
+      this.preferredAgent = null;
+      this.knownAgentLaunchers = [];
+      this.knownAgentsMachineKey = null;
       this.wrapCache = null;
       this.resetScrollX();
       this.error = null;
@@ -1203,6 +1661,7 @@ export default class OmniDiffMod extends View {
     this.selectedCommit = hash;
     this.selectedPath = null;
     this.diff = null;
+    this.lineSelection = null;
     if (!silent) cx.notify();
     try {
       const res = await this.api("commit-files", ["--hash", hash]);
@@ -1223,11 +1682,17 @@ export default class OmniDiffMod extends View {
     const entry = files.find((f) => f.path === path);
     if (!entry && this.scope !== "commits") {
       this.diff = null;
+      this.lineSelection = null;
       return;
     }
     const seq = ++this.reqSeq;
     const silentReload = keepScroll && this.diff?.path === path;
-    if (!silentReload) this.loadingDiff = true;
+    if (!silentReload) {
+      this.loadingDiff = true;
+      if (this.lineSelection?.path !== path) {
+        this.lineSelection = null;
+      }
+    }
     const apiScope = this.scope === "commits" ? "commit" : this.scope;
     const args = ["--scope", apiScope, "--path", path, "--preset", this.preset];
     if (entry?.old_path) args.push("--old-path", entry.old_path);
@@ -1244,6 +1709,22 @@ export default class OmniDiffMod extends View {
       const prevChunk = this.activeChunk;
       this.diff = d;
       this.wrapCache = null;
+      if (this.lineSelection?.path === d.path) {
+        const reResolved = resolveSelectionDetails(
+          d,
+          this.lineSelection.mode,
+          this.lineSelection.startIdx,
+          this.lineSelection.endIdx,
+          this.lineSelection.side,
+          this.lineSelection.anchorIdx
+        );
+        this.lineSelection =
+          reResolved && reResolved.lineSpec === this.lineSelection.lineSpec
+            ? reResolved
+            : null;
+      } else {
+        this.lineSelection = null;
+      }
       if (!keepScroll) {
         this.resetScrollX();
         const firstUnstaged =
@@ -1275,6 +1756,7 @@ export default class OmniDiffMod extends View {
   pickFile(path, cx) {
     if (this.selectedPath === path && this.diff) return;
     this.selectedPath = path;
+    this.lineSelection = null;
     this.expandedFolds.clear();
     this.banner = null;
     cx.spawn(async (cx) => {
@@ -1288,6 +1770,7 @@ export default class OmniDiffMod extends View {
     this.scope = nextScope;
     this.selectedPath = null;
     this.diff = null;
+    this.lineSelection = null;
     this.expandedFolds.clear();
     this.banner = null;
     cx.spawn(async (cx) => {
@@ -1365,9 +1848,16 @@ export default class OmniDiffMod extends View {
   }
 
   handleRowClick(key, cx) {
-    this.handle.focus();
-    if (key.startsWith("elide:")) {
-      const foldId = key.slice("elide:".length);
+    const baseKey = normalizeRowKey(key);
+    const mouse =
+      this.lastViewportMouse && Date.now() - this.lastViewportMouse.at < 800
+        ? this.lastViewportMouse
+        : null;
+    const shiftHeld = Boolean(mouse?.shift);
+
+    if (baseKey.startsWith("elide:")) {
+      this.handle.focus();
+      const foldId = baseKey.slice("elide:".length);
       this.expandedFolds.add(foldId);
       if (this.selectedPath) {
         cx.spawn(async (cx) => {
@@ -1376,8 +1866,12 @@ export default class OmniDiffMod extends View {
       }
       return;
     }
-    if (key.startsWith("chunk:")) {
-      const idx = Number(key.slice("chunk:".length));
+
+    if (baseKey.startsWith("chunk:")) {
+      this.lineSelection = null;
+      if (this.askOpen) this.askInput.focus();
+      else this.handle.focus();
+      const idx = Number(baseKey.slice("chunk:".length));
       if (!Number.isNaN(idx)) {
         const c = this.diff?.chunks?.[idx];
         if (this.activeChunk === idx && c?.move_info?.target_chunk != null) {
@@ -1389,22 +1883,467 @@ export default class OmniDiffMod extends View {
       }
       return;
     }
-    const parts = key.split(":");
+
+    const parts = baseKey.split(":");
     if ((parts[0] === "u" || parts[0] === "s") && parts.length >= 2) {
       const idx = Number(parts[1]);
       if (!Number.isNaN(idx)) {
         this.activeChunk = idx;
-        cx.notify();
       }
     }
+
+    if (this.diff && !this.diff.binary) {
+      const mode = this.effectiveViewMode();
+      const rawRows = mode === "split" ? this.diff.split_rows ?? [] : this.diff.unified_rows ?? [];
+      const clickedIdx = rawRows.findIndex((r) => r.key === baseKey);
+      if (clickedIdx >= 0) {
+        const row = rawRows[clickedIdx];
+        if (row.chunk_idx != null) this.activeChunk = row.chunk_idx;
+
+        let clickedSide = "both";
+        if (mode === "split" && typeof mouse?.x === "number") {
+          const halfW = this.diffPaneWidth() / 2;
+          const wantSide = mouse.x < halfW ? "before" : "after";
+          if (wantSide === "before" && row.left && !row.left.pad) {
+            clickedSide = "before";
+          } else if (wantSide === "after" && row.right && !row.right.pad) {
+            clickedSide = "after";
+          }
+        }
+
+        if (shiftHeld && this.lineSelection && this.lineSelection.path === this.diff.path) {
+          let anchor = this.lineSelection.anchorIdx ?? this.lineSelection.startIdx;
+          if (this.lineSelection.mode !== mode) {
+            const matchSet =
+              mode === "split" ? this.lineSelection.splitKeys : this.lineSelection.unifiedKeys;
+            const mapped = rawRows.findIndex((r) => matchSet?.has(r.key));
+            anchor = mapped >= 0 ? mapped : clickedIdx;
+          }
+          const rangeSide = this.lineSelection.side === clickedSide ? clickedSide : "both";
+          this.lineSelection = resolveSelectionDetails(
+            this.diff,
+            mode,
+            anchor,
+            clickedIdx,
+            rangeSide,
+            anchor
+          );
+          this.openAskComposer(cx);
+          return;
+        }
+
+        const sameSingle =
+          !this.askOpen &&
+          this.lineSelection &&
+          this.lineSelection.path === this.diff.path &&
+          this.lineSelection.mode === mode &&
+          this.lineSelection.startIdx === clickedIdx &&
+          this.lineSelection.endIdx === clickedIdx &&
+          this.lineSelection.side === clickedSide;
+
+        this.lineSelection = sameSingle
+          ? null
+          : resolveSelectionDetails(this.diff, mode, clickedIdx, clickedIdx, clickedSide, clickedIdx);
+
+        if (this.askOpen) this.askInput.focus();
+        else this.handle.focus();
+        cx.notify();
+        return;
+      }
+    }
+
+    if (this.askOpen) this.askInput.focus();
+    else this.handle.focus();
+    cx.notify();
   }
 
   handleRowRightClick(key, cx) {
-    this.handleRowClick(key, cx);
+    this.handle.focus();
+    const baseKey = normalizeRowKey(key);
+    if (baseKey.startsWith("chunk:")) {
+      const idx = Number(baseKey.slice("chunk:".length));
+      if (!Number.isNaN(idx)) this.activeChunk = idx;
+    } else {
+      const parts = baseKey.split(":");
+      if ((parts[0] === "u" || parts[0] === "s") && parts.length >= 2) {
+        const idx = Number(parts[1]);
+        if (!Number.isNaN(idx)) this.activeChunk = idx;
+      }
+    }
     // Right-clicking a chunk toggles its ✓ Reviewed state for rapid agent code review
     if (this.diff?.chunks?.length && this.scope !== "commits") {
       this.toggleChunkReview(cx);
+    } else {
+      cx.notify();
     }
+  }
+
+  rowMarkState(baseKey, mode) {
+    const path = this.diff?.path;
+    if (!path || !baseKey) return null;
+    if (this.lineSelection && this.lineSelection.path === path) {
+      const set =
+        mode === "split" ? this.lineSelection.splitKeys : this.lineSelection.unifiedKeys;
+      if (set?.has(baseKey)) {
+        return { state: "selected", side: this.lineSelection.side ?? "both" };
+      }
+    }
+    if (this.aiQueue.length > 0) {
+      for (let i = 0; i < this.aiQueue.length; i++) {
+        const it = this.aiQueue[i];
+        if (it.path !== path) continue;
+        const set = mode === "split" ? it.splitKeys : it.unifiedKeys;
+        if (set?.has(baseKey)) {
+          return { state: "queued", side: it.side ?? "both" };
+        }
+      }
+    }
+    return null;
+  }
+
+  spaceAgents() {
+    const all = agents() ?? [];
+    if (!all.length) return [];
+    const activeSpace = spaces().find((s) => s.active);
+    const f = focused();
+    const list = activeSpace ? all.filter((a) => a.space === activeSpace.id) : [...all];
+    const score = (a) => {
+      const isFocused = f?.terminal === a.address || f?.agent === a.address || a.focused;
+      const sameTab = Boolean(f?.tab && a.tab === f.tab);
+      const ready = a.status === "idle" || a.status === "done";
+      if (isFocused && ready) return 70;
+      if (sameTab && ready) return 60;
+      if (ready) return 50;
+      if (isFocused && a.status === "working") return 40;
+      if (sameTab && a.status === "working") return 30;
+      if (a.status === "working") return 20;
+      return 10;
+    };
+    return [...list].sort((a, b) => score(b) - score(a) || (b.seq ?? 0) - (a.seq ?? 0));
+  }
+
+  ensureKnownAgents(cx) {
+    if (!window()) return;
+    const { on } = currentLocation();
+    const mKey = on ?? "__local__";
+    if (this.knownAgentsMachineKey === mKey || this.loadingKnownAgents) return;
+    this.loadingKnownAgents = true;
+    cx.spawn(async (cx) => {
+      try {
+        const list = await knownAgents(on ? { on } : undefined);
+        if ((currentLocation().on ?? "__local__") === mKey) {
+          this.knownAgentLaunchers = (list ?? []).filter(
+            (p) => p.installed && Array.isArray(p.run) && p.run.length > 0
+          );
+          this.knownAgentsMachineKey = mKey;
+        }
+      } catch {
+      } finally {
+        this.loadingKnownAgents = false;
+        cx.notify();
+      }
+    });
+  }
+
+  targetAgentChoices() {
+    const live = this.spaceAgents().map((a) => {
+      const shortAddr = String(a.address || "").split("/").pop();
+      const progName = a.program?.name || a.app || "Agent";
+      return {
+        id: a.address,
+        kind: "live",
+        agent: a,
+        label: `${progName} · ${shortAddr}`,
+        compactLabel: shortAddr || progName,
+        status: a.status,
+        program: a.program ?? null,
+      };
+    });
+
+    const launchers =
+      this.knownAgentLaunchers.length > 0
+        ? this.knownAgentLaunchers.map((p) => ({
+            id: `__new__:${p.key}`,
+            kind: "new",
+            launcher: p,
+            label: `+ New ${p.name}`,
+            compactLabel: `+ ${p.name}`,
+            status: null,
+            program: p,
+          }))
+        : [
+            {
+              id: "__new__",
+              kind: "new",
+              launcher: null,
+              label: "+ New agent tab",
+              compactLabel: "+ New agent",
+              status: null,
+              program: null,
+            },
+          ];
+
+    return [...live, ...launchers];
+  }
+
+  resolvedTargetChoice() {
+    const choices = this.targetAgentChoices();
+    if (!choices.length) return null;
+    if (this.preferredAgent) {
+      const exact = choices.find((c) => c.id === this.preferredAgent);
+      if (exact) return exact;
+      if (this.preferredAgent.startsWith("__new__")) {
+        const anyNew = choices.find((c) => c.kind === "new");
+        if (anyNew) return anyNew;
+      }
+    }
+    return choices[0];
+  }
+
+  cycleTargetAgent(cx) {
+    this.ensureKnownAgents(cx);
+    const choices = this.targetAgentChoices();
+    if (!choices.length) return;
+    const cur = this.resolvedTargetChoice();
+    const idx = cur ? choices.findIndex((c) => c.id === cur.id) : -1;
+    const next = choices[(idx + 1) % choices.length];
+    this.preferredAgent = next.id;
+    if (this.askOpen) this.askInput.focus();
+    else this.handle.focus();
+    cx.notify();
+  }
+
+  openAskComposer(cx) {
+    const wasOpen = this.askOpen;
+    this.askOpen = true;
+    this.ensureKnownAgents(cx);
+    this.askInput.focus();
+    if (!wasOpen && window()) {
+      cx.timer.after(20, () => {
+        if (this.askOpen) this.askInput.focus();
+      });
+    }
+    cx.notify();
+  }
+
+  currentAskTarget() {
+    if (this.lineSelection && this.lineSelection.path === this.diff?.path) {
+      return this.lineSelection;
+    }
+    if (this.diff) {
+      return resolveActiveChunkTarget(this.diff, this.activeChunk);
+    }
+    return null;
+  }
+
+  buildDraftQueueItem(noteText) {
+    const target = this.currentAskTarget();
+    if (!target) return null;
+    return {
+      id: ++this.aiQueueSeq,
+      path: target.path,
+      scope: this.scope,
+      commitHash: this.scope === "commits" ? this.selectedCommit : null,
+      side: target.side ?? "both",
+      breadcrumb: target.breadcrumb ?? null,
+      shortLabel: target.shortLabel,
+      shortRef: target.shortRef,
+      lineSpec: target.lineSpec,
+      snippet: target.snippet,
+      note: noteText,
+      unifiedKeys: new Set(target.unifiedKeys ?? []),
+      splitKeys: new Set(target.splitKeys ?? []),
+    };
+  }
+
+  enqueueAiPrompt(cx) {
+    const note = this.askMessage.trim();
+    if (!note) {
+      this.banner = "Type a review comment first, then press + Queue (or Shift+Enter)";
+      this.askInput.focus();
+      cx.notify();
+      return;
+    }
+    const item = this.buildDraftQueueItem(note);
+    if (!item) {
+      this.banner = "Select a file or diff lines first";
+      cx.notify();
+      return;
+    }
+    this.aiQueue.push(item);
+    this.askMessage = "";
+    this.askInput.set_value("");
+    this.lineSelection = null;
+    this.banner = null;
+    this.askInput.focus();
+    cx.notify();
+  }
+
+  removeQueuedAiItem(id, cx) {
+    this.aiQueue = this.aiQueue.filter((it) => it.id !== id);
+    if (this.askOpen) this.askInput.focus();
+    else this.handle.focus();
+    cx.notify();
+  }
+
+  sendAiPrompt(cx, focusAfter = false) {
+    if (this.askSending) return;
+    const draft = this.askMessage.trim();
+    let draftItem = null;
+    if (draft) {
+      draftItem = this.buildDraftQueueItem(draft);
+      if (!draftItem && this.aiQueue.length === 0) {
+        this.banner = "Select a file or diff lines first";
+        cx.notify();
+        return;
+      }
+    }
+
+    const items = [...this.aiQueue, ...(draftItem ? [draftItem] : [])];
+    if (!items.length) {
+      this.banner = "Type an instruction for AI first";
+      this.askInput.focus();
+      cx.notify();
+      return;
+    }
+
+    const prompt = formatAiReviewPrompt(items, {
+      scope: this.scope,
+      commitHash: this.selectedCommit,
+    });
+    const choice = this.resolvedTargetChoice();
+
+    if (choice?.kind === "live" && choice.agent) {
+      const target = choice.agent;
+      if (target.status === "blocked") {
+        this.banner = `${choice.label} is blocked on a prompt/permission — resolve it or click agent pill to switch`;
+        notify({
+          title: `${choice.label} needs your attention`,
+          body: "Cannot send while agent is blocked on a question or permission. Click to inspect it, or switch target agent.",
+          level: "warning",
+          action: { name: "agent.focus", args: { terminal: target.address } },
+        });
+        cx.notify();
+        return;
+      }
+
+      this.askSending = true;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const res = await hc(["send", "--", target.address, prompt]);
+          if (res.code !== 0) {
+            let msg = (res.stderr || res.stdout || "").trim();
+            try {
+              const parsed = JSON.parse(msg);
+              if (parsed?.error?.message) msg = parsed.error.message;
+              else if (typeof parsed?.error === "string") msg = parsed.error;
+            } catch {}
+            msg = msg || `hc send exited ${res.code}`;
+            this.banner = `Send failed: ${msg}`;
+            notify({
+              title: `Failed to send to ${choice.label}`,
+              body: msg,
+              level: "error",
+            });
+            return;
+          }
+
+          const summary =
+            items.length === 1 ? items[0].shortRef : `${items.length} review comments`;
+          this.askMessage = "";
+          this.askInput.set_value("");
+          this.aiQueue = [];
+          this.lineSelection = null;
+          this.askOpen = false;
+          this.askTyping = false;
+          this.banner = `Sent ${summary} → ${choice.label}`;
+
+          notify({
+            title: `Sent to ${choice.label}`,
+            body: `${summary} · click to jump to agent`,
+            level: "success",
+            action: { name: "agent.focus", args: { terminal: target.address } },
+          });
+
+          if (focusAfter) {
+            const oid = props()?.overlay;
+            if (oid) closeOverlay(oid);
+            run("agent.focus", { terminal: target.address });
+          } else {
+            this.handle.focus();
+          }
+        } catch (e) {
+          this.banner = `Send error: ${e?.message ?? e}`;
+        } finally {
+          this.askSending = false;
+          cx.notify();
+        }
+      });
+      return;
+    }
+
+    this.askSending = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const loc = currentLocation();
+        let launcher = choice?.launcher ?? this.knownAgentLaunchers[0] ?? null;
+        if (!launcher) {
+          try {
+            const list = await knownAgents(loc.on ? { on: loc.on } : undefined);
+            const installed = (list ?? []).filter(
+              (p) => p.installed && Array.isArray(p.run) && p.run.length > 0
+            );
+            this.knownAgentLaunchers = installed;
+            this.knownAgentsMachineKey = loc.on ?? "__local__";
+            launcher = installed[0] ?? null;
+          } catch {}
+        }
+
+        if (!launcher) {
+          this.banner = "No installed AI coding agent found in Herdr";
+          notify({
+            title: "No AI agent installed",
+            body: "Start an agent in this space or install Claude Code, Codex, Gemini, or Pi.",
+            level: "error",
+          });
+          return;
+        }
+
+        const activeSpace = spaces().find((s) => s.active);
+        const folder = this.status?.root || loc.cwd || activeSpace?.folder || undefined;
+        const tabName =
+          items.length === 1 && items[0].path
+            ? `review ${items[0].path.split("/").pop()}`
+            : `review (${items.length})`;
+
+        run("tab.new", {
+          ...(activeSpace?.id ? { space: activeSpace.id } : {}),
+          ...(folder ? { folder } : {}),
+          name: tabName,
+          argv: launcher.run,
+          task: prompt,
+        });
+
+        this.askMessage = "";
+        this.askInput.set_value("");
+        this.aiQueue = [];
+        this.lineSelection = null;
+        this.askOpen = false;
+        this.askTyping = false;
+        this.banner = `Started ${launcher.name} (${tabName})`;
+
+        const oid = props()?.overlay;
+        if (oid) closeOverlay(oid);
+        else this.handle.focus();
+      } catch (e) {
+        this.banner = `Launch failed: ${e?.message ?? e}`;
+      } finally {
+        this.askSending = false;
+        cx.notify();
+      }
+    });
   }
 
   setChunkRowFlag(chunk, field, value) {
@@ -1927,9 +2866,12 @@ export default class OmniDiffMod extends View {
   }
 
   onKeyDown(e, cx) {
-    if (this.typing) {
+    if (this.typing || this.askTyping) {
       if (e.key === "escape") {
+        const wasAsk = this.askTyping;
         this.typing = false;
+        this.askTyping = false;
+        if (wasAsk) this.askOpen = false;
         this.handle.focus();
         cx.stop_propagation();
         cx.notify();
@@ -1940,6 +2882,13 @@ export default class OmniDiffMod extends View {
     if (mod) return;
 
     switch (e.key) {
+      case "a":
+      case "c":
+        if (this.diff || this.aiQueue.length > 0) {
+          this.openAskComposer(cx);
+          cx.stop_propagation();
+        }
+        break;
       case "j":
       case "down":
         this.stepFile(1, cx);
@@ -2060,6 +3009,19 @@ export default class OmniDiffMod extends View {
         cx.stop_propagation();
         break;
       case "escape": {
+        if (this.askOpen) {
+          this.askOpen = false;
+          this.askTyping = false;
+          cx.stop_propagation();
+          cx.notify();
+          break;
+        }
+        if (this.lineSelection) {
+          this.lineSelection = null;
+          cx.stop_propagation();
+          cx.notify();
+          break;
+        }
         const overlayId = props()?.overlay;
         if (overlayId) {
           closeOverlay(overlayId);
@@ -2168,183 +3130,461 @@ export default class OmniDiffMod extends View {
     return t.dim;
   }
 
-  renderChunkBanner(row, t, pal) {
+  renderChunkBanner(row, t, pal, mode = "unified") {
     const active = row.chunk_idx === this.activeChunk;
-    return h_flex()
+    const parsed = parseChunkHeaderText(row.text);
+    const railCol = active ? pal.chunkActiveRail : pal.chunkRail;
+    const borderCol = active ? pal.chunkActiveBorder : pal.chunkBorder;
+    const splitHeader =
+      mode === "split" &&
+      this.diffPaneWidth() >= 680 &&
+      Boolean(parsed.beforeRange && parsed.afterRange);
+
+    const makeHunkBadge = () =>
+      div()
+        .flex_none()
+        .h(15)
+        .px(6)
+        .rounded(4)
+        .flex()
+        .items_center()
+        .text_size(10)
+        .font_bold()
+        .whitespace_nowrap()
+        .when(active, (el) => el.bg(pal.chunkActiveRail).text_color(pal.chunkActiveInk))
+        .when(!active, (el) =>
+          el
+            .bg(pal.chunkBadgeBg)
+            .border_1()
+            .border_color(pal.chunkBorder)
+            .text_color(pal.chunkBadgeText)
+        )
+        .child(active ? `▸ ${parsed.hunkLabel}` : parsed.hunkLabel);
+
+    const makeBreadcrumb = () =>
+      div()
+        .min_w(0)
+        .h(15)
+        .px(5)
+        .rounded(3)
+        .flex()
+        .items_center()
+        .bg(pal.chunkScopeBg)
+        .truncate()
+        .text_size(10)
+        .text_color(t.foreground)
+        .child(`@ ${row.breadcrumb}`);
+
+    const appendStatusPills = (bar) =>
+      bar
+        .when(Boolean(row.move_hint), (el) =>
+          el.child(
+            div()
+              .flex_none()
+              .h(15)
+              .px(5)
+              .rounded(3)
+              .flex()
+              .items_center()
+              .bg(t.surface)
+              .text_size(9.5)
+              .whitespace_nowrap()
+              .text_color(pal.moveText)
+              .child(row.move_hint)
+          )
+        )
+        .when(this.scope === "all" && Boolean(row.staged), (el) =>
+          el.child(
+            div()
+              .flex_none()
+              .h(15)
+              .px(5)
+              .rounded(3)
+              .flex()
+              .items_center()
+              .bg(pal.stagedBg)
+              .text_size(9.5)
+              .font_semibold()
+              .whitespace_nowrap()
+              .text_color(pal.addText)
+              .child("✓ Staged")
+          )
+        )
+        .when(Boolean(row.reviewed), (el) =>
+          el.child(
+            div()
+              .flex_none()
+              .h(15)
+              .px(5)
+              .rounded(3)
+              .flex()
+              .items_center()
+              .bg(pal.reviewedBg)
+              .text_size(9.5)
+              .font_semibold()
+              .whitespace_nowrap()
+              .text_color(t.ansi6 || t.accent)
+              .child("✓ Reviewed")
+          )
+        );
+
+    const outer = h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
-      .px(10)
-      .gap(8)
-      .items_center()
+      .items_stretch()
       .overflow_hidden()
+      .cursor_pointer()
       .bg(active ? pal.chunkActiveBg : pal.chunkBg)
-      .border_l(2)
-      .border_color(active ? t.accent : t.border)
-      .child(
-        div()
-          .flex_none()
-          .text_size(10.5)
-          .font_semibold()
-          .whitespace_nowrap()
-          .text_color(active ? t.foreground : t.muted)
-          .child(row.text ?? "")
-      )
-      .when(Boolean(row.breadcrumb), (el) =>
-        el.child(
-          div()
+      .border_t_1()
+      .border_b_1()
+      .border_color(borderCol)
+      .hover((s) => s.bg(active ? pal.chunkActiveBg : pal.chunkHoverBg));
+
+    if (splitHeader) {
+      return outer
+        .child(
+          h_flex()
+            .flex_1()
             .min_w(0)
-            .truncate()
-            .text_size(10.5)
-            .text_color(t.accent || t.ansi4)
-            .child(`@ ${row.breadcrumb}`)
+            .h_full()
+            .items_stretch()
+            .overflow_hidden()
+            .child(div().w(3).h_full().flex_none().bg(railCol))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .h_full()
+                .px(7)
+                .gap(6)
+                .items_center()
+                .overflow_hidden()
+                .child(makeHunkBadge())
+                .child(
+                  div()
+                    .flex_none()
+                    .text_size(10.5)
+                    .font_semibold()
+                    .whitespace_nowrap()
+                    .text_color(active ? t.foreground : pal.chunkRangeText)
+                    .child(parsed.beforeRange)
+                )
+                .when(parsed.delLines > 0, (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .text_size(10)
+                      .font_bold()
+                      .whitespace_nowrap()
+                      .text_color(pal.delText)
+                      .child(`-${parsed.delLines}`)
+                  )
+                )
+                .when(Boolean(row.breadcrumb), (el) => el.child(makeBreadcrumb()))
+            )
         )
-      )
-      .when(Boolean(row.move_hint), (el) =>
-        el.child(
-          div()
-            .flex_none()
-            .px(5)
-            .rounded(3)
-            .bg(t.surface)
-            .text_size(10)
-            .whitespace_nowrap()
-            .text_color(pal.moveText)
-            .child(row.move_hint)
-        )
-      )
-      .when(this.scope === "all" && Boolean(row.staged), (el) =>
-        el.child(
-          div()
-            .flex_none()
-            .px(5)
-            .rounded(3)
-            .bg(pal.stagedBg)
-            .text_size(10)
-            .whitespace_nowrap()
-            .text_color(pal.addText)
-            .child("Staged")
-        )
-      )
-      .when(Boolean(row.reviewed), (el) =>
-        el.child(
-          div()
-            .flex_none()
-            .px(5)
-            .rounded(3)
-            .bg(pal.reviewedBg)
-            .text_size(10)
-            .whitespace_nowrap()
-            .text_color(t.ansi6 || t.accent)
-            .child("✓ Reviewed")
+        .child(div().w(1).h_full().flex_none().bg(borderCol))
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .items_stretch()
+            .overflow_hidden()
+            .child(div().w(3).h_full().flex_none().bg(railCol))
+            .child(
+              appendStatusPills(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .h_full()
+                  .px(7)
+                  .gap(6)
+                  .items_center()
+                  .overflow_hidden()
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(10)
+                      .font_bold()
+                      .whitespace_nowrap()
+                      .text_color(active ? t.foreground : pal.chunkBadgeText)
+                      .child(active ? `▸ ${parsed.hunkLabel}` : parsed.hunkLabel)
+                  )
+                  .child(
+                    div()
+                      .flex_none()
+                      .text_size(10.5)
+                      .font_semibold()
+                      .whitespace_nowrap()
+                      .text_color(active ? t.foreground : pal.chunkRangeText)
+                      .child(parsed.afterRange)
+                  )
+                  .when(parsed.addLines > 0, (el) =>
+                    el.child(
+                      div()
+                        .flex_none()
+                        .text_size(10)
+                        .font_bold()
+                        .whitespace_nowrap()
+                        .text_color(pal.addText)
+                        .child(`+${parsed.addLines}`)
+                    )
+                  )
+                  .child(div().flex_1().min_w(4))
+              )
+            )
+        );
+    }
+
+    return outer
+      .child(div().w(3).h_full().flex_none().bg(railCol))
+      .child(
+        appendStatusPills(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .px(8)
+            .gap(7)
+            .items_center()
+            .overflow_hidden()
+            .child(makeHunkBadge())
+            .when(Boolean(parsed.rangeLabel), (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(10.5)
+                  .font_semibold()
+                  .whitespace_nowrap()
+                  .text_color(active ? t.foreground : pal.chunkRangeText)
+                  .child(parsed.rangeLabel)
+              )
+            )
+            .when(parsed.delLines > 0, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(10)
+                  .font_bold()
+                  .whitespace_nowrap()
+                  .text_color(pal.delText)
+                  .child(`-${parsed.delLines}`)
+              )
+            )
+            .when(parsed.addLines > 0, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .text_size(10)
+                  .font_bold()
+                  .whitespace_nowrap()
+                  .text_color(pal.addText)
+                  .child(`+${parsed.addLines}`)
+              )
+            )
+            .when(Boolean(row.breadcrumb), (el) => el.child(makeBreadcrumb()))
+            .child(div().flex_1().min_w(4))
         )
       );
   }
 
   renderElideBanner(row, t, pal) {
+    const label = String(row.text ?? "unchanged lines").replace(/^…\s*|\s*…$/g, "");
     return h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
-      .px(12)
+      .px(10)
+      .gap(10)
       .items_center()
+      .overflow_hidden()
+      .cursor_pointer()
       .bg(pal?.foldBg || t.chrome)
-      .text_color(t.dim)
-      .text_size(10.5)
+      .text_color(t.muted)
+      .text_size(10)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .child(row.text ?? "… unchanged lines …");
+      .child(div().flex_1().h(1).bg(pal?.foldRule || t.border))
+      .child(div().flex_none().whitespace_nowrap().child(`↕ ${label}`))
+      .child(div().flex_1().h(1).bg(pal?.foldRule || t.border));
   }
 
-  renderUnifiedRow(row, t, pal, gutterW, scrollX = 0) {
-    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
+  renderUnifiedRow(row, t, pal, gutterW, scrollX = 0, nextRow = null) {
+    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal, "unified");
     if (row.kind === "elide") return this.renderElideBanner(row, t, pal);
 
-    const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
-    const bg = this.rowBgColor(row.row_bg, pal);
+    const inChunk = row.chunk_idx != null;
+    const active = inChunk && row.chunk_idx === this.activeChunk;
+    const isHunkEnd =
+      inChunk && (!nextRow || nextRow.chunk_idx !== row.chunk_idx) && nextRow?.kind !== "chunk";
+    const mark = this.rowMarkState(normalizeRowKey(row.key), "unified");
+    const diffBg = this.rowBgColor(row.row_bg, pal);
+    const bg =
+      mark?.state === "selected"
+        ? diffBg
+          ? mixHex(diffBg, pal.askText, 0.22)
+          : pal.askRowBg
+        : mark?.state === "queued"
+          ? diffBg
+            ? mixHex(diffBg, pal.moveText, 0.16)
+            : pal.queuedRowBg
+          : diffBg;
+    const railCol =
+      mark?.state === "selected"
+        ? pal.askText
+        : mark?.state === "queued"
+          ? pal.moveText
+          : active
+            ? pal.chunkActiveRail
+            : inChunk
+              ? pal.chunkRail
+              : "#00000000";
+    const numCol =
+      mark?.state === "selected"
+        ? pal.askText
+        : mark?.state === "queued"
+          ? pal.moveText
+          : inChunk
+            ? active
+              ? t.muted
+              : mixHex(t.dim, t.muted, 0.45)
+            : t.dim;
     const marker = row.marker ?? " ";
     return h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
-      .items_center()
+      .items_stretch()
       .overflow_hidden()
       .when(Boolean(bg), (el) => el.bg(bg))
-      .border_l(2)
-      .border_color(active ? t.accent : "#00000000")
-      .child(
-        div()
-          .w(gutterW)
-          .flex_none()
-          .px(3)
-          .text_right()
-          .whitespace_nowrap()
-          .text_color(t.dim)
-          .child(row.old_no != null ? String(row.old_no) : "")
+      .when(isHunkEnd, (el) =>
+        el.border_b_1().border_color(active ? pal.chunkActiveEndBorder : pal.chunkEndBorder)
       )
+      .child(div().w(3).h_full().flex_none().bg(railCol))
       .child(
-        div()
-          .w(gutterW)
-          .flex_none()
-          .px(3)
-          .text_right()
-          .whitespace_nowrap()
-          .text_color(t.dim)
-          .child(row.new_no != null ? String(row.new_no) : "")
-      )
-      .child(
-        div()
-          .w(15)
-          .flex_none()
-          .text_center()
-          .text_color(this.markerColor(marker, t, pal))
-          .child(marker)
-      )
-      .child(
-        div()
+        h_flex()
           .flex_1()
           .min_w(0)
           .h_full()
-          .overflow_hidden()
-          .flex()
           .items_center()
+          .overflow_hidden()
           .child(
-            h_flex()
+            div()
+              .w(gutterW)
               .flex_none()
-              .pr(16)
+              .px(3)
+              .text_right()
+              .whitespace_nowrap()
+              .text_color(numCol)
+              .when(Boolean(mark), (el) => el.font_semibold())
+              .child(row.old_no != null ? String(row.old_no) : "")
+          )
+          .child(
+            div()
+              .w(gutterW)
+              .flex_none()
+              .px(3)
+              .text_right()
+              .whitespace_nowrap()
+              .text_color(numCol)
+              .when(Boolean(mark), (el) => el.font_semibold())
+              .child(row.new_no != null ? String(row.new_no) : "")
+          )
+          .child(
+            div()
+              .w(15)
+              .flex_none()
+              .text_center()
+              .text_color(this.markerColor(marker, t, pal))
+              .child(marker)
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .h_full()
+              .overflow_hidden()
+              .flex()
               .items_center()
-              .when(scrollX > 0, (el) => el.ml(-scrollX))
-              .children(
-                this.renderSegments(
-                  row.segs ?? [],
-                  t,
-                  pal,
-                  row.row_bg,
-                  Boolean(row.continuation)
-                )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .pr(16)
+                  .items_center()
+                  .when(scrollX > 0, (el) => el.ml(-scrollX))
+                  .children(
+                    this.renderSegments(
+                      row.segs ?? [],
+                      t,
+                      pal,
+                      row.row_bg,
+                      Boolean(row.continuation)
+                    )
+                  )
               )
           )
       );
   }
 
-  renderSplitSide(cell, t, pal, gutterW, scrollX = 0) {
+  renderSplitSide(
+    cell,
+    t,
+    pal,
+    gutterW,
+    scrollX = 0,
+    markState = null,
+    railCol = "#00000000",
+    inChunk = false,
+    active = false
+  ) {
     if (!cell) {
-      return h_flex().flex_1().min_w(0).h(ROW_H).bg(pal.emptySplit);
+      return h_flex()
+        .flex_1()
+        .min_w(0)
+        .h_full()
+        .items_stretch()
+        .bg(pal.emptySplit)
+        .child(div().w(3).h_full().flex_none().bg(railCol));
     }
-    const bg = this.rowBgColor(cell.row_bg, pal);
+    const diffBg = this.rowBgColor(cell.row_bg, pal);
+    const bg =
+      markState === "selected" && !cell.pad
+        ? diffBg
+          ? mixHex(diffBg, pal.askText, 0.22)
+          : pal.askRowBg
+        : markState === "queued" && !cell.pad
+          ? diffBg
+            ? mixHex(diffBg, pal.moveText, 0.16)
+            : pal.queuedRowBg
+          : diffBg;
     if (cell.pad) {
       return h_flex()
         .flex_1()
         .min_w(0)
-        .h(ROW_H)
-        .when(Boolean(bg), (el) => el.bg(bg));
+        .h_full()
+        .items_stretch()
+        .when(Boolean(diffBg), (el) => el.bg(diffBg))
+        .child(div().w(3).h_full().flex_none().bg(railCol));
     }
+    const numCol =
+      markState === "selected"
+        ? pal.askText
+        : markState === "queued"
+          ? pal.moveText
+          : inChunk
+            ? active
+              ? t.muted
+              : mixHex(t.dim, t.muted, 0.45)
+            : t.dim;
     return h_flex()
       .flex_1()
       .min_w(0)
-      .h(ROW_H)
+      .h_full()
       .items_center()
       .overflow_hidden()
       .when(Boolean(bg), (el) => el.bg(bg))
+      .child(div().w(3).h_full().flex_none().bg(railCol))
       .child(
         div()
           .w(gutterW)
@@ -2352,7 +3592,8 @@ export default class OmniDiffMod extends View {
           .px(3)
           .text_right()
           .whitespace_nowrap()
-          .text_color(t.dim)
+          .text_color(numCol)
+          .when(Boolean(markState), (el) => el.font_semibold())
           .child(cell.line_no != null ? String(cell.line_no) : "")
       )
       .child(
@@ -2390,22 +3631,51 @@ export default class OmniDiffMod extends View {
       );
   }
 
-  renderSplitRow(row, t, pal, gutterW, scrollX = 0) {
-    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
+  renderSplitRow(row, t, pal, gutterW, scrollX = 0, nextRow = null) {
+    if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal, "split");
     if (row.kind === "elide") return this.renderElideBanner(row, t, pal);
 
-    const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
+    const inChunk = row.chunk_idx != null;
+    const active = inChunk && row.chunk_idx === this.activeChunk;
+    const isHunkEnd =
+      inChunk && (!nextRow || nextRow.chunk_idx !== row.chunk_idx) && nextRow?.kind !== "chunk";
+    const mark = this.rowMarkState(normalizeRowKey(row.key), "split");
+    const leftMark =
+      mark && (mark.side === "both" || mark.side === "before") ? mark.state : null;
+    const rightMark =
+      mark && (mark.side === "both" || mark.side === "after") ? mark.state : null;
+    const baseRail = active ? pal.chunkActiveRail : inChunk ? pal.chunkRail : "#00000000";
+    const leftRail =
+      leftMark === "selected" ? pal.askText : leftMark === "queued" ? pal.moveText : baseRail;
+    const rightRail =
+      rightMark === "selected" ? pal.askText : rightMark === "queued" ? pal.moveText : baseRail;
+    const dividerCol = inChunk ? (active ? pal.chunkActiveBorder : pal.chunkBorder) : t.border;
     return h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
-      .items_center()
+      .items_stretch()
       .overflow_hidden()
-      .border_l(2)
-      .border_color(active ? t.accent : "#00000000")
-      .child(this.renderSplitSide(row.left, t, pal, gutterW, scrollX))
-      .child(div().w(1).h(ROW_H).flex_none().bg(t.border))
-      .child(this.renderSplitSide(row.right, t, pal, gutterW, scrollX));
+      .when(isHunkEnd, (el) =>
+        el.border_b_1().border_color(active ? pal.chunkActiveEndBorder : pal.chunkEndBorder)
+      )
+      .child(
+        this.renderSplitSide(row.left, t, pal, gutterW, scrollX, leftMark, leftRail, inChunk, active)
+      )
+      .child(div().w(1).h_full().flex_none().bg(dividerCol))
+      .child(
+        this.renderSplitSide(
+          row.right,
+          t,
+          pal,
+          gutterW,
+          scrollX,
+          rightMark,
+          rightRail,
+          inChunk,
+          active
+        )
+      );
   }
 
   renderBinaryView(d, t, pal) {
@@ -2659,7 +3929,7 @@ export default class OmniDiffMod extends View {
     const counterW = Math.max(38, (digits * 2 + 1) * 7 + 10);
 
     const actionBtn = (id, label, icon, color, tip, handler, opts = {}) => {
-      const { active = false, width = null } = opts;
+      const { active = false, width = null, keepFocus = false } = opts;
       const iconOnly = compactActions && Boolean(icon);
       return h_flex()
         .id(id)
@@ -2673,7 +3943,7 @@ export default class OmniDiffMod extends View {
         .cursor_pointer()
         .border_1()
         .border_color(active ? color : t.border)
-        .bg(active ? withAlpha(color, "24") : t.surface)
+        .bg(active ? mixHex(t.surface, color || t.accent, 0.20) : t.surface)
         .text_color(color ?? t.foreground)
         .text_size(11)
         .whitespace_nowrap()
@@ -2681,7 +3951,7 @@ export default class OmniDiffMod extends View {
         .hover((s) => s.bg(t.hover))
         .on_mouse_down("left", stop)
         .on_click((_e, cx) => {
-          this.handle.focus();
+          if (!keepFocus) this.handle.focus();
           handler(cx);
         })
         .when(Boolean(icon), (el) =>
@@ -2689,6 +3959,23 @@ export default class OmniDiffMod extends View {
         )
         .when(!iconOnly, (el) => el.child(label));
     };
+
+    const hasLineSel = this.lineSelection?.path === d.path;
+    const askBtnLabel = hasLineSel
+      ? `Ask ${this.lineSelection.shortLabel.replace(" (before)", "")}`
+      : "Ask AI";
+    const askBtnTip = hasLineSel
+      ? `Ask AI about ${this.lineSelection.lineSpec} (a)`
+      : "Ask AI about active hunk — or click / Shift+Click diff lines first (a)";
+    const askBtn = actionBtn(
+      "hunk-ask-ai",
+      askBtnLabel,
+      "ask",
+      pal.askText,
+      askBtnTip,
+      (cx) => this.openAskComposer(cx),
+      { active: this.askOpen || hasLineSel, keepFocus: true }
+    );
 
     const stageSlotW = compactActions ? 26 : 68;
     const revertSlotW = compactActions ? 26 : 60;
@@ -2840,6 +4127,7 @@ export default class OmniDiffMod extends View {
             .gap(5)
             .flex_none()
             .items_center()
+            .child(askBtn)
             .when(Boolean(cur?.move_info?.target_chunk != null), (mEl) =>
               mEl.child(
                 actionBtn(
@@ -2920,37 +4208,46 @@ export default class OmniDiffMod extends View {
             )
         )
       )
-      .when(chunks.length === 0 && editable, (el) =>
-        el
-          .when(!isStaged && (!fileEntry || Boolean(fileEntry.unstaged_part)), (stEl) =>
-            stEl.child(
-              actionBtn(
-                "file-stage-toolbar",
-                compactActions ? "Stage" : "Stage File",
-                "stage",
-                pal.addText,
-                "Stage file to Git index (s / S)",
-                (cx) => this.stageFile(d.path, cx)
-              )
-            )
-          )
-          .when(
-            isStaged ||
-              (this.scope === "all" &&
-                Boolean(fileEntry?.staged_part) &&
-                !fileEntry?.unstaged_part),
-            (unEl) =>
-              unEl.child(
-                actionBtn(
-                  "file-unstage-toolbar",
-                  compactActions ? "Unstage" : "Unstage File",
-                  "unstage",
-                  t.ansi3,
-                  "Unstage file from index (u / U)",
-                  (cx) => this.unstageFile(d.path, cx)
+      .when(chunks.length === 0, (el) =>
+        el.child(
+          h_flex()
+            .gap(5)
+            .flex_none()
+            .items_center()
+            .child(askBtn)
+            .when(
+              editable && !isStaged && (!fileEntry || Boolean(fileEntry.unstaged_part)),
+              (stEl) =>
+                stEl.child(
+                  actionBtn(
+                    "file-stage-toolbar",
+                    compactActions ? "Stage" : "Stage File",
+                    "stage",
+                    pal.addText,
+                    "Stage file to Git index (s / S)",
+                    (cx) => this.stageFile(d.path, cx)
+                  )
                 )
-              )
-          )
+            )
+            .when(
+              editable &&
+                (isStaged ||
+                  (this.scope === "all" &&
+                    Boolean(fileEntry?.staged_part) &&
+                    !fileEntry?.unstaged_part)),
+              (unEl) =>
+                unEl.child(
+                  actionBtn(
+                    "file-unstage-toolbar",
+                    compactActions ? "Unstage" : "Unstage File",
+                    "unstage",
+                    t.ansi3,
+                    "Unstage file from index (u / U)",
+                    (cx) => this.unstageFile(d.path, cx)
+                  )
+                )
+            )
+        )
       );
   }
 
@@ -3659,6 +4956,13 @@ export default class OmniDiffMod extends View {
           .overflow_hidden()
           .font_family(font)
           .text_size(11.5)
+          .on_mouse_down("left", (e, _cx) => {
+            this.lastViewportMouse = {
+              shift: Boolean(e.modifiers?.shift),
+              x: typeof e.local_position?.x === "number" ? e.local_position.x : null,
+              at: Date.now(),
+            };
+          })
           .on_scroll_wheel((e, cx) =>
             this.onDiffScrollWheel(e, maxScrollX, cx, false)
           )
@@ -3671,11 +4975,12 @@ export default class OmniDiffMod extends View {
               (range) =>
                 rows
                   .slice(range.start, range.end)
-                  .map((row) =>
-                    mode === "split"
-                      ? this.renderSplitRow(row, t, pal, gutterW, effectiveScrollX)
-                      : this.renderUnifiedRow(row, t, pal, gutterW, effectiveScrollX)
-                  )
+                  .map((row, offset) => {
+                    const nextRow = rows[range.start + offset + 1] ?? null;
+                    return mode === "split"
+                      ? this.renderSplitRow(row, t, pal, gutterW, effectiveScrollX, nextRow)
+                      : this.renderUnifiedRow(row, t, pal, gutterW, effectiveScrollX, nextRow);
+                  })
             )
               .size_full()
               .track_scroll(this.diffScroll)
@@ -3891,6 +5196,456 @@ export default class OmniDiffMod extends View {
       );
   }
 
+  renderAiComposer(t, pal) {
+    const hasSel = Boolean(this.lineSelection);
+    const hasQueue = this.aiQueue.length > 0;
+    if (!this.askOpen && !hasSel && !hasQueue) return null;
+
+    const stop = (_e, cx) => cx.stop_propagation();
+    const narrow = this.size.width < 520;
+    const font = this.codeFont();
+    const askInkRgb = parseHexRgb(pal.askText);
+    const askBtnFg =
+      askInkRgb && 0.299 * askInkRgb[0] + 0.587 * askInkRgb[1] + 0.114 * askInkRgb[2] > 150
+        ? "#11131a"
+        : "#ffffff";
+
+    // Compact 1-row selection strip when lines are single-clicked without opening prompt input yet
+    if (!this.askOpen && hasSel && !hasQueue) {
+      return h_flex()
+        .id("omnidiff-ask-strip")
+        .h(28)
+        .flex_none()
+        .px(10)
+        .gap(7)
+        .items_center()
+        .bg(t.chrome)
+        .border_t(1)
+        .border_color(t.border)
+        .on_mouse_down("left", stop)
+        .child(svg(`${ICONS}/ask.svg`).size(12).flex_none().text_color(pal.askText))
+        .child(
+          div()
+            .px(6)
+            .py(1)
+            .flex_none()
+            .rounded(4)
+            .bg(pal.askBg)
+            .font_family(font)
+            .text_size(10.5)
+            .font_semibold()
+            .whitespace_nowrap()
+            .text_color(pal.askText)
+            .child(this.lineSelection.shortRef)
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(10.5)
+            .text_color(t.dim)
+            .child(
+              narrow
+                ? "Marked"
+                : "Shift+Click another row to mark range · press a to ask AI"
+            )
+        )
+        .child(
+          h_flex()
+            .id("ask-strip-open")
+            .h(21)
+            .px(8)
+            .gap(4)
+            .flex_none()
+            .items_center()
+            .rounded(5)
+            .cursor_pointer()
+            .bg(pal.askText)
+            .text_color(askBtnFg)
+            .text_size(10.5)
+            .font_semibold()
+            .whitespace_nowrap()
+            .hover((s) => s.opacity(0.9))
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => this.openAskComposer(cx))
+            .child("Ask AI (a)")
+        )
+        .child(
+          div()
+            .id("ask-strip-clear")
+            .size(20)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .cursor_pointer()
+            .text_size(12)
+            .text_color(t.dim)
+            .tooltip("Clear marked lines (Esc)")
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              this.lineSelection = null;
+              this.handle.focus();
+              cx.notify();
+            })
+            .child("×")
+        );
+    }
+
+    const target = this.currentAskTarget();
+    const choice = this.resolvedTargetChoice();
+    const hasDraft = Boolean(this.askMessage.trim());
+    const totalCount = this.aiQueue.length + (hasDraft && target ? 1 : 0);
+    const canSend = totalCount > 0 && !this.askSending;
+    const canQueue = hasDraft && Boolean(target) && !this.askSending;
+
+    const statusColor =
+      choice?.status === "blocked"
+        ? t.blocked || pal.delText
+        : choice?.status === "working"
+          ? t.working || t.ansi3
+          : choice?.status === "done"
+            ? t.done || pal.addText
+            : choice?.kind === "live"
+              ? t.idle || pal.addText
+              : pal.askText;
+    const progGlyph = choice?.program ? programIcon(choice.program, 11, t.muted) : null;
+
+    return v_flex()
+      .id("omnidiff-ask-tray")
+      .flex_none()
+      .bg(t.chrome)
+      .border_t(1)
+      .border_color(t.border)
+      .on_mouse_down("left", stop)
+      .child(
+        h_flex()
+          .h(27)
+          .px(9)
+          .gap(6)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .child(svg(`${ICONS}/ask.svg`).size(12).flex_none().text_color(pal.askText))
+          .when(Boolean(target), (el) =>
+            el.child(
+              h_flex()
+                .px(6)
+                .h(19)
+                .gap(4)
+                .min_w(0)
+                .items_center()
+                .rounded(4)
+                .bg(pal.askBg)
+                .font_family(font)
+                .text_size(10.5)
+                .text_color(pal.askText)
+                .child(div().truncate().max_w(narrow ? 150 : 280).child(target.shortRef))
+                .when(hasSel, (xEl) =>
+                  xEl.child(
+                    div()
+                      .id("ask-target-unmark")
+                      .cursor_pointer()
+                      .text_size(11)
+                      .text_color(pal.askText)
+                      .tooltip("Unmark lines (target whole hunk instead)")
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => {
+                        this.lineSelection = null;
+                        if (this.askOpen) this.askInput.focus();
+                        cx.notify();
+                      })
+                      .child("×")
+                  )
+                )
+            )
+          )
+          .when(!target && hasQueue, (el) =>
+            el.child(
+              div()
+                .text_size(10.5)
+                .text_color(t.muted)
+                .child("Batch review queue")
+            )
+          )
+          .child(div().flex_1().min_w(0))
+          .when(Boolean(choice), (el) =>
+            el.child(
+              h_flex()
+                .id("ask-agent-cycle")
+                .h(20)
+                .px(6)
+                .gap(4.5)
+                .flex_none()
+                .items_center()
+                .rounded(4)
+                .cursor_pointer()
+                .bg(t.surface)
+                .border_1()
+                .border_color(choice.status === "blocked" ? statusColor : t.border)
+                .text_size(10.5)
+                .whitespace_nowrap()
+                .text_color(t.foreground)
+                .tooltip(
+                  choice.kind === "live"
+                    ? `Target agent: ${choice.label} (${choice.status}) — click to switch agent or + New tab`
+                    : `${choice.label} — click to cycle available agents`
+                )
+                .hover((s) => s.bg(t.hover))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.cycleTargetAgent(cx))
+                .child(div().size(6).flex_none().rounded(3).bg(statusColor))
+                .when(Boolean(progGlyph), (g) => g.child(progGlyph))
+                .child(narrow ? choice.compactLabel : choice.label)
+            )
+          )
+          .child(
+            div()
+              .id("ask-tray-close")
+              .size(20)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .cursor_pointer()
+              .text_size(12)
+              .text_color(t.dim)
+              .tooltip(this.askOpen ? "Close prompt bar (Esc)" : "Clear queued comments")
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => {
+                if (this.askOpen) {
+                  this.askOpen = false;
+                  this.askTyping = false;
+                } else {
+                  this.aiQueue = [];
+                }
+                this.handle.focus();
+                cx.notify();
+              })
+              .child("×")
+          )
+      )
+      .when(hasQueue, (el) =>
+        el.child(
+          h_flex()
+            .id("omnidiff-ask-queue-row")
+            .h(26)
+            .px(9)
+            .gap(5)
+            .items_center()
+            .overflow_x_scrollbar()
+            .bg(t.surface)
+            .border_b(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .flex_none()
+                .text_size(10)
+                .font_semibold()
+                .whitespace_nowrap()
+                .text_color(pal.moveText)
+                .child(`Queued (${this.aiQueue.length}):`)
+            )
+            .children(
+              this.aiQueue.map((it) =>
+                h_flex()
+                  .id(`ask-q-pill-${it.id}`)
+                  .h(19)
+                  .px(6)
+                  .gap(4)
+                  .flex_none()
+                  .items_center()
+                  .rounded(4)
+                  .bg(pal.queuedBadgeBg)
+                  .text_size(10)
+                  .whitespace_nowrap()
+                  .text_color(t.foreground)
+                  .tooltip(`${it.lineSpec}\n${it.note}`)
+                  .child(
+                    div()
+                      .font_family(font)
+                      .text_color(pal.moveText)
+                      .child(it.shortRef)
+                  )
+                  .child(
+                    div()
+                      .text_color(t.muted)
+                      .child(it.note.length > 22 ? `${it.note.slice(0, 21)}…` : it.note)
+                  )
+                  .child(
+                    div()
+                      .id(`ask-q-rm-${it.id}`)
+                      .cursor_pointer()
+                      .text_color(t.dim)
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => this.removeQueuedAiItem(it.id, cx))
+                      .child("×")
+                  )
+              )
+            )
+            .when(this.aiQueue.length > 1, (cEl) =>
+              cEl.child(
+                div()
+                  .id("ask-q-clear-all")
+                  .px(5)
+                  .flex_none()
+                  .cursor_pointer()
+                  .text_size(10)
+                  .whitespace_nowrap()
+                  .text_color(t.dim)
+                  .hover((s) => s.text_color(pal.delText))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => {
+                    this.aiQueue = [];
+                    if (this.askOpen) this.askInput.focus();
+                    else this.handle.focus();
+                    cx.notify();
+                  })
+                  .child("Clear all")
+              )
+            )
+        )
+      )
+      .when(this.askOpen, (el) =>
+        el.child(
+          h_flex()
+            .p(7)
+            .gap(6)
+            .items_center()
+            .child(
+              div()
+                .id("omnidiff-ask-box")
+                .flex_1()
+                .min_w(0)
+                .h(29)
+                .px(9)
+                .flex()
+                .items_center()
+                .rounded(6)
+                .bg(t.background)
+                .border_1()
+                .border_color(this.askTyping ? pal.askText : t.border)
+                .cursor_text()
+                .on_mouse_down("left", stop)
+                .child(
+                  Input.new(this.askInput)
+                    .h_full()
+                    .text_size(12)
+                    .text_color(t.foreground)
+                )
+            )
+            .child(
+              div()
+                .id("ask-queue-btn")
+                .h(29)
+                .px(narrow ? 7 : 9)
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded(6)
+                .border_1()
+                .border_color(canQueue ? pal.moveText : t.border)
+                .bg(t.surface)
+                .text_color(canQueue ? pal.moveText : t.dim)
+                .text_size(11)
+                .whitespace_nowrap()
+                .tooltip("Add to multi-comment review queue (Shift+Enter)")
+                .when(canQueue, (qEl) => qEl.cursor_pointer().hover((s) => s.bg(t.hover)))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  if (canQueue) this.enqueueAiPrompt(cx);
+                })
+                .child(narrow ? "+Q" : "+ Queue")
+            )
+            .child(
+              div()
+                .id("ask-send-btn")
+                .h(29)
+                .px(narrow ? 9 : 12)
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded(6)
+                .bg(canSend ? pal.askText : t.raised)
+                .text_color(canSend ? askBtnFg : t.dim)
+                .text_size(11.5)
+                .font_semibold()
+                .whitespace_nowrap()
+                .tooltip("Send directly to target AI agent (Enter · Cmd+Enter to also focus agent)")
+                .when(canSend, (sEl) => sEl.cursor_pointer().hover((s) => s.opacity(0.92)))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  if (canSend) this.sendAiPrompt(cx, false);
+                })
+                .child(
+                  this.askSending
+                    ? "Sending…"
+                    : totalCount > 1
+                      ? `Send (${totalCount})`
+                      : "Send"
+                )
+            )
+        )
+      )
+      .when(!this.askOpen && hasQueue, (el) =>
+        el.child(
+          h_flex()
+            .px(9)
+            .py(5)
+            .gap(6)
+            .justify_between()
+            .items_center()
+            .child(
+              div()
+                .id("ask-reopen-btn")
+                .px(8)
+                .h(24)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(11)
+                .text_color(t.foreground)
+                .hover((s) => s.bg(t.hover))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.openAskComposer(cx))
+                .child("+ Add another comment (a)")
+            )
+            .child(
+              div()
+                .id("ask-send-queued-btn")
+                .px(11)
+                .h(24)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .bg(pal.askText)
+                .text_color(askBtnFg)
+                .text_size(11)
+                .font_semibold()
+                .hover((s) => s.opacity(0.92))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.sendAiPrompt(cx, false))
+                .child(
+                  this.askSending
+                    ? "Sending…"
+                    : `Send ${this.aiQueue.length} queued`
+                )
+            )
+        )
+      );
+  }
+
   renderFooter(t) {
     const stagedCount = this.status?.staged?.length ?? 0;
     const allCount = this.status?.all?.length ?? 0;
@@ -3990,6 +5745,8 @@ export default class OmniDiffMod extends View {
     const pal = buildPalette(t, settings().dark !== false);
     const wide = this.isWide();
 
+    const aiComposer = this.renderAiComposer(t, pal);
+
     return v_flex()
       .id("omnidiff-root")
       .size_full()
@@ -4024,6 +5781,33 @@ export default class OmniDiffMod extends View {
             el.child(this.renderSidebarOrList(t, pal, wide))
           )
           .child(this.renderDiffPane(t, pal))
+      )
+      .when(Boolean(aiComposer), (el) => el.child(aiComposer))
+      .when(this.scope === "commits" && Boolean(this.banner), (el) =>
+        el.child(
+          h_flex()
+            .px(10)
+            .py(4)
+            .flex_none()
+            .justify_between()
+            .items_center()
+            .bg(t.raised)
+            .border_t(1)
+            .border_color(t.border)
+            .child(div().text_size(11).text_color(t.muted).truncate().child(this.banner))
+            .child(
+              div()
+                .id("dismiss-commits-banner")
+                .cursor_pointer()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .on_click((_e, cx) => {
+                  this.banner = null;
+                  cx.notify();
+                })
+                .child("×")
+            )
+        )
       )
       .when(this.scope !== "commits", (el) => el.child(this.renderFooter(t)));
   }
