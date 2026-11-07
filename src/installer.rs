@@ -23,6 +23,80 @@ fn detect_active_layout(skip_herdr_cli: bool) -> Option<String> {
     }
 }
 
+fn extract_theme_name(val: &Value, appearance: &str) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        let primary = if appearance == "light" { "light" } else { "dark" };
+        let fallback = if primary == "light" { "dark" } else { "light" };
+        for key in [primary, fallback] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Determines whether `main-omnidiff` needs a theme synced from the user's previous/base layout.
+/// Returns `Some(theme_name)` when `main-omnidiff` has no theme set yet (or when switching fresh
+/// from another live layout that has an explicit theme pick).
+pub(crate) fn detect_theme_to_sync(
+    app_home: &Path,
+    live_other_layout: Option<&str>,
+    base_layout_name: &str,
+) -> Option<String> {
+    let settings_val: Value = fs::read_to_string(app_home.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let appearance = settings_val
+        .get("appearance")
+        .and_then(Value::as_str)
+        .unwrap_or("dark");
+
+    let state_dir = app_home.join("layouts").join(".state");
+    let read_state_theme = |layout_name: &str| -> Option<String> {
+        let raw = fs::read_to_string(state_dir.join(format!("{layout_name}.json"))).ok()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        v.get("theme")
+            .and_then(|th| extract_theme_name(th, appearance))
+            .or_else(|| {
+                v.get("file")
+                    .and_then(|f| f.get("theme"))
+                    .and_then(|th| extract_theme_name(th, appearance))
+            })
+    };
+
+    if let Some(live) = live_other_layout
+        && let Some(t) = read_state_theme(live)
+    {
+        return Some(t);
+    }
+
+    // If `main-omnidiff` already has its own theme pick in `.state/main-omnidiff.json`, keep it.
+    if read_state_theme("main-omnidiff").is_some() {
+        return None;
+    }
+
+    for candidate in [base_layout_name, "main"] {
+        if let Some(t) = read_state_theme(candidate) {
+            return Some(t);
+        }
+    }
+
+    settings_val
+        .get("theme")
+        .and_then(|th| extract_theme_name(th, appearance))
+}
+
 fn has_changes_node(node: &Value) -> bool {
     let Some(obj) = node.as_object() else {
         return false;
@@ -142,7 +216,8 @@ pub fn install_with_bin_dir(
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.get("previous_layout")?.as_str().map(String::from));
 
-    let active_layout = detect_active_layout(skip_herdr_cli).or(saved_prev_layout);
+    let live_other_layout = detect_active_layout(skip_herdr_cli);
+    let active_layout = live_other_layout.clone().or(saved_prev_layout);
     let base_layout_name = active_layout
         .as_deref()
         .filter(|name| {
@@ -156,6 +231,12 @@ pub fn install_with_bin_dir(
         .unwrap_or("main")
         .to_string();
 
+    let theme_to_sync = detect_theme_to_sync(
+        app_home,
+        live_other_layout.as_deref(),
+        &base_layout_name,
+    );
+
     if let Some(prev) = &active_layout {
         let _ = fs::write(
             &install_meta_path,
@@ -164,14 +245,35 @@ pub fn install_with_bin_dir(
     }
 
     let cloned_layout_path = layouts_dir.join("main-omnidiff.json");
+    let mut freshly_cloned = false;
+    if !cloned_layout_path.is_file() && !skip_herdr_cli {
+        let clone_arg = json!({
+            "name": base_layout_name,
+            "as": "main-omnidiff",
+        })
+        .to_string();
+        if Command::new("herdr-app")
+            .args(["do", "layout.clone", &clone_arg])
+            .output()
+            .is_ok_and(|o| o.status.success())
+            && cloned_layout_path.is_file()
+        {
+            freshly_cloned = true;
+        }
+    }
+
     let source_layout_path = {
-        let candidate = layouts_dir.join(format!("{base_layout_name}.json"));
-        if candidate.is_file() {
-            candidate
-        } else if cloned_layout_path.is_file() {
+        if freshly_cloned || (cloned_layout_path.is_file() && base_layout_name == "main") {
             cloned_layout_path.clone()
         } else {
-            layouts_dir.join("main.json")
+            let candidate = layouts_dir.join(format!("{base_layout_name}.json"));
+            if candidate.is_file() {
+                candidate
+            } else if cloned_layout_path.is_file() {
+                cloned_layout_path.clone()
+            } else {
+                layouts_dir.join("main.json")
+            }
         }
     };
     let mut layout_patched = false;
@@ -197,6 +299,12 @@ pub fn install_with_bin_dir(
             let _ = Command::new("herdr-app")
                 .args(["do", "layout.switch", &switch_arg])
                 .output();
+            if let Some(ref theme_name) = theme_to_sync {
+                let theme_arg = json!({ "name": theme_name }).to_string();
+                let _ = Command::new("herdr-app")
+                    .args(["do", "app.theme", &theme_arg])
+                    .output();
+            }
         }
     }
 

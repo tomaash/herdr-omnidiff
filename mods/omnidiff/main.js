@@ -70,33 +70,260 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function withAlpha(hex, alpha) {
-  if (!hex || typeof hex !== "string" || !hex.startsWith("#")) return "#00000000";
-  if (hex.length === 4) {
-    return `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}${alpha}`;
+export function parseHexRgb(hex) {
+  if (!hex || typeof hex !== "string" || !hex.startsWith("#")) return null;
+  const raw = hex.slice(1);
+  if (raw.length === 3 || raw.length === 4) {
+    const r = parseInt(raw[0] + raw[0], 16);
+    const g = parseInt(raw[1] + raw[1], 16);
+    const b = parseInt(raw[2] + raw[2], 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return [r, g, b];
   }
-  return `${hex.slice(0, 7)}${alpha}`;
+  if (raw.length === 6 || raw.length === 8) {
+    const r = parseInt(raw.slice(0, 2), 16);
+    const g = parseInt(raw.slice(2, 4), 16);
+    const b = parseInt(raw.slice(4, 6), 16);
+    if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+    return [r, g, b];
+  }
+  return null;
+}
+
+function toHex6(hex, fallback = "#888888") {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return fallback;
+  return (
+    "#" +
+    rgb
+      .map((c) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+export function mixHex(baseHex, tintHex, weight) {
+  const a = parseHexRgb(baseHex);
+  const b = parseHexRgb(tintHex);
+  if (!a && !b) return "#000000";
+  if (!a) return toHex6(tintHex);
+  if (!b) return toHex6(baseHex);
+  const w = Math.max(0, Math.min(1, weight));
+  const r = Math.round(a[0] * (1 - w) + b[0] * w);
+  const g = Math.round(a[1] * (1 - w) + b[1] * w);
+  const bl = Math.round(a[2] * (1 - w) + b[2] * w);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${bl.toString(16).padStart(2, "0")}`;
 }
 
 const NOISE_DIR_RE =
   /(?:^|\/)(?:target|node_modules|\.build|DerivedData|\.DerivedData|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.next|\.turbo|\.gradle)(?:\/|$)/;
 
-function buildPalette(t) {
+export function buildPalette(t, isDark = true) {
+  const bg = t.background || (isDark ? "#1a1b26" : "#f5f5f7");
+  const surface = t.surface || bg;
+  const chrome = t.chrome || bg;
+  const accent = t.accent || t.ansi4 || "#7aa2f7";
+  // Blend terminal green (often warm lime) slightly toward theme cyan for crisp IDE diff-emerald
+  const addAccent = mixHex(t.ansi2 || "#9ece6a", t.ansi6 || accent, isDark ? 0.34 : 0.16);
+  const delAccent = toHex6(t.ansi1, "#f7768e");
+  const moveAccent = toHex6(t.ansi5 || accent, "#bb9af7");
+  const updAccent = toHex6(accent, "#7aa2f7");
+
+  const segI = mixHex(bg, addAccent, isDark ? 0.32 : 0.28);
+  const segD = mixHex(bg, delAccent, isDark ? 0.30 : 0.26);
+  const segU = mixHex(bg, updAccent, isDark ? 0.30 : 0.24);
+  const segM = mixHex(bg, moveAccent, isDark ? 0.25 : 0.20);
+
   return {
-    segI: withAlpha(t.ansi2, "3a"),
-    segD: withAlpha(t.ansi1, "3a"),
-    segU: withAlpha(t.ansi3, "40"),
-    segM: withAlpha(t.ansi4, "28"),
-    rowI: withAlpha(t.ansi2, "14"),
-    rowD: withAlpha(t.ansi1, "14"),
-    rowU: withAlpha(t.ansi3, "12"),
-    rowM: withAlpha(t.ansi4, "12"),
-    emptySplit: withAlpha(t.chrome, "88"),
-    stagedBg: withAlpha(t.ansi2, "28"),
-    reviewedBg: withAlpha(t.ansi6, "28"),
-    summaryBg: withAlpha(t.ansi4, "24"),
-    fallbackBg: withAlpha(t.ansi3, "24"),
+    addText: addAccent,
+    delText: delAccent,
+    moveText: moveAccent,
+    updText: updAccent,
+    segI,
+    segD,
+    segU,
+    segM,
+    rowI: mixHex(bg, addAccent, isDark ? 0.13 : 0.12),
+    rowD: mixHex(bg, delAccent, isDark ? 0.12 : 0.11),
+    rowU: mixHex(bg, updAccent, isDark ? 0.12 : 0.11),
+    rowM: mixHex(bg, moveAccent, isDark ? 0.11 : 0.10),
+    emptySplit: mixHex(bg, chrome, 0.65),
+    chunkBg: mixHex(bg, chrome, 0.55),
+    chunkActiveBg: mixHex(bg, accent, isDark ? 0.16 : 0.14),
+    foldBg: mixHex(bg, chrome, 0.80),
+    stagedBg: mixHex(surface, addAccent, 0.22),
+    reviewedBg: mixHex(surface, t.ansi6 || accent, 0.22),
+    summaryBg: mixHex(surface, accent, 0.20),
+    fallbackBg: mixHex(surface, t.ansi3 || accent, 0.20),
+    tui: {
+      insert_bg: segI,
+      delete_bg: segD,
+      move_bg: segM,
+      update_bg: segU,
+      overlay_fg: toHex6(t.foreground, "#c0caf5"),
+      cross_highlight_bg: mixHex(bg, accent, isDark ? 0.38 : 0.30),
+      search_bg: mixHex(bg, t.ansi3 || accent, isDark ? 0.36 : 0.28),
+      before_title_fg: delAccent,
+      after_title_fg: addAccent,
+    },
   };
+}
+
+const SYNTAX_KEYWORDS = new Set([
+  "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "crate", "def", "default", "defer", "delete", "do", "dyn", "elif", "else",
+  "enum", "export", "extends", "extern", "finally", "fn", "for", "from", "func",
+  "function", "go", "guard", "if", "impl", "import", "in", "interface", "let",
+  "loop", "match", "mod", "move", "mut", "namespace", "new", "override", "package",
+  "priv", "private", "protected", "protocol", "pub", "public", "raise", "readonly",
+  "ref", "return", "select", "static", "struct", "super", "switch", "throw",
+  "throws", "trait", "try", "type", "typeof", "unsafe", "use", "var", "where",
+  "while", "with", "yield",
+]);
+
+const SYNTAX_LITERALS = new Set([
+  "true", "false", "True", "False", "null", "nil", "None", "Some", "Ok", "Err",
+  "undefined", "NaN", "Infinity", "self", "Self", "this",
+]);
+
+const SYNTAX_PRIMITIVES = new Set([
+  "bool", "boolean", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128",
+  "isize", "u8", "u16", "u32", "u64", "u128", "usize", "str", "string", "number",
+  "void", "any", "never", "unknown", "object", "symbol", "bigint", "int", "float",
+]);
+
+const RUST_TOKEN_RE =
+  /(\/\/.*)|(#!?\[[^\]]*\])|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')|('(?:static|[a-z_][a-z0-9_]*)\b)|\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.[\d_]+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*!(?=\s*[([{])|[A-Za-z_][A-Za-z0-9_]*(?=\s*\()|[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+const GENERIC_CODE_TOKEN_RE =
+  /(\/\/.*|--\s.*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*(?:\.[\d_]+)?)\b|\b([A-Za-z_][A-Za-z0-9_$]*(?=\s*\()|[A-Za-z_][A-Za-z0-9_$]*\b)/g;
+
+const PROSE_TOKEN_RE = /(`[^`]+`)|(\*\*[^*]+\*\*)/g;
+
+function isProseFile(lang, path) {
+  const l = String(lang || "").toLowerCase();
+  if (l === "markdown" || l === "plain text" || l === "text") return true;
+  return /\.(?:md|mdx|txt|rst|adoc)$/i.test(String(path || ""));
+}
+
+export function tokenizeSyntaxSegment(text, t, lang, isProse, state, onHighlightBg) {
+  if (!text) return [];
+  const defaultFg = t.foreground;
+  const punctFg = onHighlightBg ? t.foreground : t.muted || t.foreground;
+  const commentFg = t.dim || t.muted || defaultFg;
+
+  if (state.inComment) {
+    return [{ t: text, fg: commentFg }];
+  }
+
+  if (isProse) {
+    if (!state.seenNonSpace && /^\s*#{1,6}\s/.test(text)) {
+      state.seenNonSpace = true;
+      return [{ t: text, fg: t.ansi4 || t.accent || defaultFg }];
+    }
+    if (/\S/.test(text)) state.seenNonSpace = true;
+    const runs = [];
+    const pushRun = (s, fg) => {
+      if (!s) return;
+      if (runs.length && runs[runs.length - 1].fg === fg) {
+        runs[runs.length - 1].t += s;
+      } else {
+        runs.push({ t: s, fg });
+      }
+    };
+    let last = 0;
+    PROSE_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = PROSE_TOKEN_RE.exec(text)) !== null) {
+      if (m.index > last) pushRun(text.slice(last, m.index), defaultFg);
+      if (m[1]) pushRun(m[0], t.ansi6 || t.accent || defaultFg);
+      else pushRun(m[0], t.ansi3 || defaultFg);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) pushRun(text.slice(last), defaultFg);
+    return runs;
+  }
+
+  const runs = [];
+  const pushRun = (s, fg) => {
+    if (!s) return;
+    if (runs.length && runs[runs.length - 1].fg === fg) {
+      runs[runs.length - 1].t += s;
+    } else {
+      runs.push({ t: s, fg });
+    }
+  };
+
+  let work = text;
+  if (!state.seenNonSpace) {
+    const hashMatch = /^(\s*)(#(?!!|\[|[0-9a-fA-F]{3,8}\b).*)$/.exec(work);
+    if (hashMatch) {
+      state.seenNonSpace = true;
+      state.inComment = true;
+      pushRun(hashMatch[1], defaultFg);
+      pushRun(work.slice(hashMatch[1].length), commentFg);
+      return runs;
+    }
+  }
+  if (/\S/.test(work)) state.seenNonSpace = true;
+
+  const isRust = String(lang || "").toLowerCase() === "rust";
+  const re = isRust ? RUST_TOKEN_RE : GENERIC_CODE_TOKEN_RE;
+  re.lastIndex = 0;
+  let last = 0;
+  let m;
+
+  while ((m = re.exec(work)) !== null) {
+    if (m.index > last) {
+      const gap = work.slice(last, m.index);
+      pushRun(gap, /^\s+$/.test(gap) ? defaultFg : punctFg);
+    }
+    const tok = m[0];
+    if (m[1]) {
+      // Line comment (`//...` or `-- ...`) — consumes remainder of line across later segments too
+      state.inComment = true;
+      pushRun(tok, commentFg);
+    } else if (isRust && m[2]) {
+      // Rust attribute `#[...]`
+      pushRun(tok, t.ansi6 || t.ansi3 || defaultFg);
+    } else if ((isRust && m[3]) || (!isRust && m[2])) {
+      // String / char literal
+      pushRun(tok, t.ansi2 || defaultFg);
+    } else if (isRust && m[4]) {
+      // Rust lifetime `'a`, `'static`
+      pushRun(tok, t.ansi3 || t.ansi5 || defaultFg);
+    } else if ((isRust && m[5]) || (!isRust && m[3])) {
+      // Numeric literal
+      pushRun(tok, t.ansi3 || defaultFg);
+    } else {
+      // Identifier / keyword / call / type
+      const ident = tok;
+      let fg = defaultFg;
+      if (ident.endsWith("!")) {
+        fg = t.ansi4 || t.accent || defaultFg;
+      } else if (SYNTAX_KEYWORDS.has(ident)) {
+        fg = t.ansi5 || t.accent || defaultFg;
+      } else if (SYNTAX_LITERALS.has(ident)) {
+        fg = t.ansi3 || defaultFg;
+      } else if (SYNTAX_PRIMITIVES.has(ident) || (/^[A-Z]/.test(ident) && /[a-z]/.test(ident))) {
+        fg = t.ansi6 || t.ansi3 || defaultFg;
+      } else if (/^[A-Z][A-Z0-9_]{1,}$/.test(ident)) {
+        fg = t.ansi3 || defaultFg;
+      } else {
+        const afterIdx = m.index + tok.length;
+        if (work[afterIdx] === "(" || /^\s*\(/.test(work.slice(afterIdx, afterIdx + 4))) {
+          fg = t.ansi4 || t.accent || defaultFg;
+        }
+      }
+      pushRun(tok, fg);
+    }
+    last = m.index + tok.length;
+  }
+
+  if (last < work.length) {
+    const tail = work.slice(last);
+    pushRun(tail, state.inComment ? commentFg : /^\s+$/.test(tail) ? defaultFg : punctFg);
+  }
+  return runs;
 }
 
 function sameFileEntry(a, b) {
@@ -1653,7 +1880,15 @@ export default class OmniDiffMod extends View {
     cx.spawn(async (cx) => {
       try {
         const apiScope = this.scope === "commits" ? "commit" : this.scope;
-        const args = ["--scope", apiScope, "--preset", this.preset];
+        const pal = buildPalette(theme(), settings().dark !== false);
+        const args = [
+          "--scope",
+          apiScope,
+          "--preset",
+          this.preset,
+          "--palette",
+          JSON.stringify(pal.tui),
+        ];
         if (!repoReviewOnly && this.selectedPath) {
           args.push("--path", this.selectedPath);
           const entry = this.activeFiles().find((f) => f.path === this.selectedPath);
@@ -1844,28 +2079,77 @@ export default class OmniDiffMod extends View {
 
   // ---- Rendering Helpers ---------------------------------------------------
 
-  renderSegments(segs, t, pal) {
-    return segs.map((seg) => {
-      if (!seg.op) {
-        return div().flex_none().whitespace_nowrap().child(seg.t);
+  renderSegments(segs, t, pal, rowBg = null, continuation = false) {
+    const lang = this.diff?.language || "";
+    const isProse = isProseFile(lang, this.diff?.path || this.selectedPath);
+    const state = { inComment: false, seenNonSpace: Boolean(continuation) };
+    const out = [];
+
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      const op = seg.op;
+      let bg = null;
+      if (op === "i") bg = pal.segI;
+      else if (op === "d") bg = pal.segD;
+      else if (op === "u") {
+        bg = rowBg === "d" ? pal.segD : rowBg === "i" ? pal.segI : pal.segU;
+      } else if (op === "m") {
+        bg = pal.segM;
       }
-      const bg =
-        seg.op === "i"
-          ? pal.segI
-          : seg.op === "d"
-            ? pal.segD
-            : seg.op === "u"
-              ? pal.segU
-              : pal.segM;
-      const fg = seg.op === "m" ? t.muted : t.foreground;
-      return div()
-        .flex_none()
-        .whitespace_nowrap()
-        .rounded(2)
-        .bg(bg)
-        .text_color(fg)
-        .child(seg.t);
-    });
+
+      if (op === "m") {
+        if (/\S/.test(seg.t || "")) state.seenNonSpace = true;
+        out.push(
+          div()
+            .flex_none()
+            .whitespace_nowrap()
+            .rounded(2)
+            .bg(bg)
+            .text_color(t.muted)
+            .child(seg.t)
+        );
+        continue;
+      }
+
+      const runs = tokenizeSyntaxSegment(seg.t || "", t, lang, isProse, state, Boolean(bg));
+      if (bg && runs.length <= 1) {
+        const fg = runs[0]?.fg || t.foreground;
+        out.push(
+          div()
+            .flex_none()
+            .whitespace_nowrap()
+            .rounded(2)
+            .bg(bg)
+            .text_color(fg)
+            .child(seg.t)
+        );
+      } else if (bg) {
+        out.push(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .rounded(2)
+            .bg(bg)
+            .children(
+              runs.map((r) =>
+                div().flex_none().whitespace_nowrap().text_color(r.fg).child(r.t)
+              )
+            )
+        );
+      } else {
+        for (let k = 0; k < runs.length; k++) {
+          out.push(
+            div()
+              .flex_none()
+              .whitespace_nowrap()
+              .text_color(runs[k].fg)
+              .child(runs[k].t)
+          );
+        }
+      }
+    }
+
+    return out;
   }
 
   rowBgColor(tag, pal) {
@@ -1876,11 +2160,11 @@ export default class OmniDiffMod extends View {
     return null;
   }
 
-  markerColor(marker, t) {
-    if (marker === "+") return t.ansi2;
-    if (marker === "-") return t.ansi1;
-    if (marker === "~") return t.ansi3;
-    if (marker === "⇄") return t.ansi4;
+  markerColor(marker, t, pal) {
+    if (marker === "+") return pal?.addText || t.ansi2;
+    if (marker === "-") return pal?.delText || t.ansi1;
+    if (marker === "~") return pal?.updText || t.accent || t.ansi4;
+    if (marker === "⇄") return pal?.moveText || t.ansi5 || t.ansi4;
     return t.dim;
   }
 
@@ -1894,7 +2178,7 @@ export default class OmniDiffMod extends View {
       .gap(8)
       .items_center()
       .overflow_hidden()
-      .bg(active ? t.selected : t.raised)
+      .bg(active ? pal.chunkActiveBg : pal.chunkBg)
       .border_l(2)
       .border_color(active ? t.accent : t.border)
       .child(
@@ -1912,7 +2196,7 @@ export default class OmniDiffMod extends View {
             .min_w(0)
             .truncate()
             .text_size(10.5)
-            .text_color(t.ansi4)
+            .text_color(t.accent || t.ansi4)
             .child(`@ ${row.breadcrumb}`)
         )
       )
@@ -1925,7 +2209,7 @@ export default class OmniDiffMod extends View {
             .bg(t.surface)
             .text_size(10)
             .whitespace_nowrap()
-            .text_color(t.ansi6)
+            .text_color(pal.moveText)
             .child(row.move_hint)
         )
       )
@@ -1938,7 +2222,7 @@ export default class OmniDiffMod extends View {
             .bg(pal.stagedBg)
             .text_size(10)
             .whitespace_nowrap()
-            .text_color(t.ansi2)
+            .text_color(pal.addText)
             .child("Staged")
         )
       )
@@ -1951,20 +2235,20 @@ export default class OmniDiffMod extends View {
             .bg(pal.reviewedBg)
             .text_size(10)
             .whitespace_nowrap()
-            .text_color(t.ansi6)
+            .text_color(t.ansi6 || t.accent)
             .child("✓ Reviewed")
         )
       );
   }
 
-  renderElideBanner(row, t) {
+  renderElideBanner(row, t, pal) {
     return h_flex()
       .w_full()
       .h(ROW_H)
       .flex_none()
       .px(12)
       .items_center()
-      .bg(t.chrome)
+      .bg(pal?.foldBg || t.chrome)
       .text_color(t.dim)
       .text_size(10.5)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1973,7 +2257,7 @@ export default class OmniDiffMod extends View {
 
   renderUnifiedRow(row, t, pal, gutterW, scrollX = 0) {
     if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
-    if (row.kind === "elide") return this.renderElideBanner(row, t);
+    if (row.kind === "elide") return this.renderElideBanner(row, t, pal);
 
     const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
     const bg = this.rowBgColor(row.row_bg, pal);
@@ -2012,7 +2296,7 @@ export default class OmniDiffMod extends View {
           .w(15)
           .flex_none()
           .text_center()
-          .text_color(this.markerColor(marker, t))
+          .text_color(this.markerColor(marker, t, pal))
           .child(marker)
       )
       .child(
@@ -2029,7 +2313,15 @@ export default class OmniDiffMod extends View {
               .pr(16)
               .items_center()
               .when(scrollX > 0, (el) => el.ml(-scrollX))
-              .children(this.renderSegments(row.segs ?? [], t, pal))
+              .children(
+                this.renderSegments(
+                  row.segs ?? [],
+                  t,
+                  pal,
+                  row.row_bg,
+                  Boolean(row.continuation)
+                )
+              )
           )
       );
   }
@@ -2068,7 +2360,7 @@ export default class OmniDiffMod extends View {
           .w(15)
           .flex_none()
           .text_center()
-          .text_color(this.markerColor(cell.marker, t))
+          .text_color(this.markerColor(cell.marker, t, pal))
           .child(cell.marker)
       )
       .child(
@@ -2085,14 +2377,22 @@ export default class OmniDiffMod extends View {
               .pr(16)
               .items_center()
               .when(scrollX > 0, (el) => el.ml(-scrollX))
-              .children(this.renderSegments(cell.segs ?? [], t, pal))
+              .children(
+                this.renderSegments(
+                  cell.segs ?? [],
+                  t,
+                  pal,
+                  cell.row_bg,
+                  Boolean(cell.continuation)
+                )
+              )
           )
       );
   }
 
   renderSplitRow(row, t, pal, gutterW, scrollX = 0) {
     if (row.kind === "chunk") return this.renderChunkBanner(row, t, pal);
-    if (row.kind === "elide") return this.renderElideBanner(row, t);
+    if (row.kind === "elide") return this.renderElideBanner(row, t, pal);
 
     const active = row.chunk_idx != null && row.chunk_idx === this.activeChunk;
     return h_flex()
@@ -2108,7 +2408,7 @@ export default class OmniDiffMod extends View {
       .child(this.renderSplitSide(row.right, t, pal, gutterW, scrollX));
   }
 
-  renderBinaryView(d, t) {
+  renderBinaryView(d, t, pal) {
     const c = d.content;
     const isPic = c?.kind === "picture" || Boolean(c?.comparison) || Boolean(d.picture_media);
 
@@ -2275,9 +2575,9 @@ export default class OmniDiffMod extends View {
                 members.slice(0, 120).map((m, idx) => {
                   const col =
                     m.status === "added"
-                      ? t.ansi2
+                      ? pal.addText
                       : m.status === "removed"
-                        ? t.ansi1
+                        ? pal.delText
                         : t.ansi3;
                   let detail = "";
                   if (m.detail?.kind === "text") {
@@ -2508,7 +2808,7 @@ export default class OmniDiffMod extends View {
                 .bg(pal.summaryBg)
                 .text_size(10)
                 .whitespace_nowrap()
-                .text_color(t.ansi4)
+                .text_color(pal.updText)
                 .child(summaryLabel)
             )
           )
@@ -2520,16 +2820,16 @@ export default class OmniDiffMod extends View {
                 .items_center()
                 .text_size(10.5)
                 .when(d.counts.insertions > 0, (x) =>
-                  x.child(div().whitespace_nowrap().text_color(t.ansi2).child(`+${d.counts.insertions}`))
+                  x.child(div().whitespace_nowrap().text_color(pal.addText).child(`+${d.counts.insertions}`))
                 )
                 .when(d.counts.deletions > 0, (x) =>
-                  x.child(div().whitespace_nowrap().text_color(t.ansi1).child(`−${d.counts.deletions}`))
+                  x.child(div().whitespace_nowrap().text_color(pal.delText).child(`−${d.counts.deletions}`))
                 )
                 .when(d.counts.updates > 0, (x) =>
-                  x.child(div().whitespace_nowrap().text_color(t.ansi3).child(`~${d.counts.updates}`))
+                  x.child(div().whitespace_nowrap().text_color(pal.updText).child(`~${d.counts.updates}`))
                 )
                 .when(d.counts.moves > 0, (x) =>
-                  x.child(div().whitespace_nowrap().text_color(t.ansi4).child(`⇄${d.counts.moves}`))
+                  x.child(div().whitespace_nowrap().text_color(pal.moveText).child(`⇄${d.counts.moves}`))
                 )
             )
           )
@@ -2546,7 +2846,7 @@ export default class OmniDiffMod extends View {
                   "hunk-jump-move",
                   compactActions ? "⇄" : "Move",
                   null,
-                  t.ansi6,
+                  pal.moveText,
                   "Jump to moved counterpart (m)",
                   (cx) => this.jumpToChunk(cur.move_info.target_chunk, cx)
                 )
@@ -2573,7 +2873,7 @@ export default class OmniDiffMod extends View {
                       "hunk-stage",
                       "Stage",
                       "stage",
-                      t.ansi2,
+                      pal.addText,
                       "Accept / stage this hunk to Git index (s)",
                       (cx) => this.stageActiveChunk(cx),
                       { width: stageSlotW }
@@ -2585,7 +2885,7 @@ export default class OmniDiffMod extends View {
                     "hunk-revert",
                     "Revert",
                     "revert",
-                    t.ansi1,
+                    pal.delText,
                     "Reject / revert this hunk in working tree (x · reversible via Undo)",
                     (cx) => this.revertActiveChunk(cx),
                     { width: revertSlotW }
@@ -2628,7 +2928,7 @@ export default class OmniDiffMod extends View {
                 "file-stage-toolbar",
                 compactActions ? "Stage" : "Stage File",
                 "stage",
-                t.ansi2,
+                pal.addText,
                 "Stage file to Git index (s / S)",
                 (cx) => this.stageFile(d.path, cx)
               )
@@ -2654,17 +2954,17 @@ export default class OmniDiffMod extends View {
       );
   }
 
-  renderFileRow(f, t) {
+  renderFileRow(f, t, pal) {
     const selected = this.selectedPath === f.path;
     const parts = f.path.split("/");
     const name = parts.pop();
     const statusColor =
       f.status === "A" || f.status === "?"
-        ? t.ansi2
+        ? pal.addText
         : f.status === "D" || f.status === "U"
-          ? t.ansi1
+          ? pal.delText
           : f.status === "R"
-            ? t.ansi4
+            ? pal.updText
             : t.ansi3;
 
     const miniBtn = (id, icon, tip, color, onClick) =>
@@ -2713,7 +3013,7 @@ export default class OmniDiffMod extends View {
           .min_w(0)
           .items_center()
           .when(Boolean(f.reviewed), (el) =>
-            el.child(div().mr(4).text_size(10).text_color(t.ansi2).child("✓"))
+            el.child(div().mr(4).text_size(10).text_color(pal.addText).child("✓"))
           )
           .child(
             div()
@@ -2732,16 +3032,16 @@ export default class OmniDiffMod extends View {
           )
       )
       .when(f.add > 0, (el) =>
-        el.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`))
+        el.child(div().flex_none().text_size(10.5).text_color(pal.addText).child(`+${f.add}`))
       )
       .when(f.del > 0, (el) =>
-        el.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`))
+        el.child(div().flex_none().text_size(10.5).text_color(pal.delText).child(`−${f.del}`))
       )
       .when(this.scope !== "commits", (el) =>
         el
           .when(this.scope !== "staged" && f.unstaged_part, (x) =>
             x.child(
-              miniBtn(`st-${f.path}`, "stage", "Stage file (S)", t.ansi2, (_e, cx) =>
+              miniBtn(`st-${f.path}`, "stage", "Stage file (S)", pal.addText, (_e, cx) =>
                 this.stageFile(f.path, cx)
               )
             )
@@ -2763,7 +3063,7 @@ export default class OmniDiffMod extends View {
       );
   }
 
-  renderSidebarOrList(t, fullHeight) {
+  renderSidebarOrList(t, pal, fullHeight) {
     const files = this.activeFiles();
     const commits = this.status?.commits ?? [];
     const st = this.status;
@@ -2820,7 +3120,7 @@ export default class OmniDiffMod extends View {
                       .border_1()
                       .border_color(t.border)
                       .text_size(10.5)
-                      .text_color(t.ansi2)
+                      .text_color(pal.addText)
                       .hover((s) => s.bg(t.hover))
                       .on_click((_e, cx) =>
                         this.runMutation("Staged all files", "stage-all", [], cx)
@@ -2869,7 +3169,7 @@ export default class OmniDiffMod extends View {
                 .border_1()
                 .border_color(t.border)
                 .text_size(10.5)
-                .text_color(t.ansi2)
+                .text_color(pal.addText)
                 .hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => this.runMutation("Staged all files", "stage-all", [], cx))
                 .child("+ Stage All")
@@ -2974,7 +3274,7 @@ export default class OmniDiffMod extends View {
           .min_h(0)
           .overflow_y_scrollbar()
           .p(5)
-          .children(files.map((f) => this.renderFileRow(f, t)))
+          .children(files.map((f) => this.renderFileRow(f, t, pal)))
           .when(!files.length, (el) =>
             el.child(
               div()
@@ -3337,7 +3637,7 @@ export default class OmniDiffMod extends View {
         .min_h(0)
         .when(this.sidebarCollapsed, (el) => el.child(this.renderCompactFileBar(t)))
         .when(Boolean(toolbar), (el) => el.child(toolbar))
-        .child(this.renderBinaryView(d, t));
+        .child(this.renderBinaryView(d, t, pal));
     }
 
     const { rows } = this.resolvedRowsAndChunkMap(metrics);
@@ -3687,7 +3987,7 @@ export default class OmniDiffMod extends View {
     }
 
     const t = theme();
-    const pal = buildPalette(t);
+    const pal = buildPalette(t, settings().dark !== false);
     const wide = this.isWide();
 
     return v_flex()
@@ -3721,7 +4021,7 @@ export default class OmniDiffMod extends View {
           .min_h(0)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .when(!this.sidebarCollapsed, (el) =>
-            el.child(this.renderSidebarOrList(t, wide))
+            el.child(this.renderSidebarOrList(t, pal, wide))
           )
           .child(this.renderDiffPane(t, pal))
       )

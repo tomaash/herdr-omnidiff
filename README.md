@@ -1,44 +1,106 @@
 # herdr-omnidiff
 
-An AST-aware, content-aware Git diff & hunk-staging replacement mod for [Herdr](https://herdr.dev), powered by [`ivankovic/omnidiff`](https://github.com/ivankovic/omnidiff) and a native compiled Rust backend (`herdr-omnidiff`).
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Herdr Mod](https://img.shields.io/badge/Herdr-Mod%20%26%20Layout-7aa2f7)](https://herdr.dev)
+[![Powered by OmniDiff](https://img.shields.io/badge/diff%20engine-omnidiff%20%2B%20Patience-9ece6a)](https://github.com/ivankovic/omnidiff)
+
+An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[Herdr](https://herdr.dev)**, powered by **[`ivankovic/omnidiff`](https://github.com/ivankovic/omnidiff)** and a native Rust backend (`herdr-omnidiff`).
+
+`herdr-omnidiff` replaces Herdr's default line-based `changes` panel inside a cloned personal layout (`main-omnidiff`) and binds **`cmd-shift-g`** to a wide (`94% × 90%`) Side-by-Side review window over any layout—combining Tree-sitter structural token diffs, moved-code cross-jumping, picture/archive diff cards, 0ms optimistic hunk staging, an Undo journal, and live Herdr theme synchronization.
 
 ![OmniDiff Preview](preview.png)
 
-## Highlights
+---
 
-- **Zero-lag Native Rust Engine + Thin GPUI Presenter**: All Git plumbing, parallel `git` status/numstat/log queries, `omnidiff --mode json` execution, UTF-8 byte-span slicing, Patience Side-by-Side alignment, and zero-context patch construction run in native Rust (`~/.local/bin/herdr-omnidiff`). `mods/omnidiff/main.js` stays a lightweight stateless GPUI virtual-list presenter.
-- **Structural & Content-Aware Diffing via `omnidiff`**:
-  - Tree-sitter AST token spans (`insert`, `delete`, `update`, `move`) with moved-block (`⇄`) cross-hunk jumping (`m`) and enclosing function/class `@ reference_line` breadcrumbs.
-  - Semantic summary badges (`Moved only`, `Whitespace only`, `Comments only`, `Identical`).
-  - Native Picture diff cards (side-by-side before/after previews, changed pixel percentages, bounding boxes) and Container diff cards (`ZIP`, `TAR`, `DOCX`, `EPUB`, `ODT`).
-  - Automatic pure-Rust Patience fallback when `omnidiff` is unavailable or `large_residual` triggers.
-- **Full Change Acceptance, Rejection & Agent Review Workflow**:
-  - **Hunk-level Stage / Unstage** (`s` / `u`): Applies individual hunks directly to the Git index (`git hash-object` + `git update-index` with Patience/3-way index mapping) across both `All` and `Unstaged`/`Staged` scopes — including adjacent hunks, partially-staged files, untracked files, deletions, and renames.
-  - **Hunk-level Revert & File Discard with Undo Journal** (`x` / `z`): Reverts hunks in the working tree with SHA-256 optimistic concurrency protection so concurrent agent edits are never clobbered, backed by a persistent 25-entry Undo stack.
-  - **Agent Code Review Checkmarks** (`v` or right-click row): Mark hunks/files `✓ Reviewed`, keyed by content hash so subsequent agent edits automatically re-flag modified hunks.
-  - **1-Click Interactive OmniDiff TUI** (`t`): Opens full interactive `omnidiff` (with Kitty terminal image diff modes) in a split terminal pane or new tab.
-- **Dual Docked + Wide Floating Side-by-Side Modes**:
-  - Replaces `changes` in `layouts/main-omnidiff.json` (`460px` default right panel, resizable up to `1600px`; switches from Unified to Side-by-Side automatically once the diff pane has `>= 920px` of width).
-  - Global `cmd-shift-g` opens a wide (`94%` window width × `90%` height) draggable Side-by-Side window over any layout.
-  - Sticky-gutter synchronized horizontal scrolling (2-finger trackpad swipe, `Shift` + wheel, draggable bottom scrollbar, `←`/`→` or `h`/`l` keys) plus 1-click / `w` Soft Line Wrap so code context is never clipped.
+## Features
+
+### Structural & Content-Aware Diffing
+- **Tree-sitter AST Token Diffs (`--minimal` preset by default)**: Highlights only the syntactic tokens that changed (`insert`, `delete`, `update`, `move`) rather than painting whole rewritten lines, with one-click cycling between `Minimal`, `Full`, and `Auto` presets.
+- **Moved-Block Detection (`⇄`) & Scope Breadcrumbs**: Cross-links moved hunks so pressing `m` (or clicking the `Move` badge) jumps straight between source and destination, with enclosing function/struct/class `@ breadcrumb` headers.
+- **Semantic Change Badges**: Flags changes that are `Moved only`, `Whitespace only`, `Comments only`, or `Identical` at a glance.
+- **Rich Binary & Archive Cards**:
+  - **Pictures (`PNG`, `JPEG`, `WebP`, `GIF`, etc.)**: Side-by-side before/after previews, changed-pixel counts/percentages, and bounding-box regions.
+  - **Containers (`ZIP`, `TAR`, `DOCX`, `EPUB`, `ODT`)**: Structured member-by-member diff summaries.
+  - **1-Click Interactive TUI (`t`)**: Opens [`omnidiff`](https://github.com/ivankovic/omnidiff) directly in a split Herdr terminal pane or tab (including Kitty terminal graphics image diff modes).
+- **Automatic Pure-Rust Fallback**: Falls back transparently to built-in [`similar`](https://crates.io/crates/similar) Patience line + intra-line diffing when `omnidiff` is not installed or when a generated/minified file exceeds `omnidiff`'s residual cap.
+
+### Fast Hunk Acceptance, Rejection & Agent Review
+- **0ms Optimistic Hunk Stage / Unstage (`s` / `u`)**: Stages or unstages individual hunks directly in the Git index (`git hash-object` + `git update-index` with Patience + `git merge-file` 3-way index mapping) across `All`, `Unstaged`, and `Staged` scopes—handling adjacent hunks, partially staged files, untracked files, renames, and deletions cleanly.
+- **Safe Working-Tree Hunk Revert & Undo Journal (`x` / `z`)**: Reverts individual hunks or discards whole files with SHA-256 optimistic concurrency checks so concurrent AI agent edits are never clobbered, backed by a persistent **25-entry Undo stack**.
+- **Content-Hashed Review Checkmarks (`v` / Right-Click)**: Mark hunks or files `✓ Reviewed`; if an agent modifies that hunk again later, its signature changes and the checkmark automatically clears.
+- **Inline Commit Bar**: Commit staged changes (or stage-all + commit in one step) directly from the footer.
+
+### Responsive Ergonomics & Live Theme Sync
+- **Dual Docked + Wide Floating Modes**:
+  - **Docked Workspace Panel**: Sits in the right `Changes` slot of `main-omnidiff` (`460px` default, resizable `300px`–`1600px`), automatically switching from Unified to lockstep Side-by-Side Split once the diff pane reaches `920px`.
+  - **Wide Shortcut Window (`cmd-shift-g`)**: Opens a draggable `94% × 90%` Side-by-Side review window over any layout.
+- **Zero-Clip Long Lines**: Sticky line-number gutters with synchronized horizontal trackpad/wheel scrolling, a draggable bottom scrollbar, keyboard panning (`←`/`→`, `h`/`l`, `0`/`$`), and a 1-click / `w` **Soft Line Wrap** toggle.
+- **Native Herdr Theme Synchronization**:
+  - Inherits your active Herdr layout theme on install and reacts live to `app.theme` switches (Tokyo Night, Catppuccin, Paper, Atom One, etc.).
+  - Blends row/span diff highlights and code syntax token colors directly against Herdr's `theme()` and `settings().dark`.
+  - Generates a matching `[custom_palette]` (`OMNIDIFF_CONFIG`) whenever launching the interactive `omnidiff` TUI—without modifying your `~/.config/omnidiff/config.toml`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Herdr["Herdr Desktop (gpui-kit / mods/omnidiff)"]
+    UI["OmniDiffMod (View)<br/>Virtual List + Sticky Toolbar + Theme Mixer"]
+  end
+  subgraph Engine["~/.local/bin/herdr-omnidiff (Native Rust)"]
+    API["CLI API<br/>status · diff · stage-chunk · revert-chunk · undo"]
+    CACHE["SHA-256 AST Diff Cache &<br/>25-Entry Undo Journal"]
+  end
+  subgraph Tools["Local Developer Toolchain"]
+    GIT["git plumbing<br/>(lock-free status, hash-object, update-index)"]
+    OD["omnidiff --mode json<br/>(+ pure-Rust Patience fallback)"]
+  end
+
+  UI -- "exec() JSON" --> API
+  API --> CACHE
+  API --> GIT
+  API --> OD
+```
+
+All heavy lifting—Git plumbing, blob materialization, `omnidiff --mode json` execution, UTF-8 byte-offset slicing, Patience Side-by-Side alignment, and index patch math—runs in compiled Rust (`~/.local/bin/herdr-omnidiff`). `mods/omnidiff/main.js` stays a stateless GPUI virtual-list presenter with zero background polling loops or timer animations.
+
+---
 
 ## Requirements
 
-- [Herdr](https://herdr.dev) (`herdr-app`)
-- Rust toolchain (`cargo`)
-- [`omnidiff`](https://github.com/ivankovic/omnidiff) (`brew install ivankovic/tap/omnidiff` or `cargo install omnidiff`)
+- **[Herdr](https://herdr.dev)** (`herdr-app` on `PATH`, installed automatically by the macOS/Linux Herdr app)
+- **`git`** (`2.25+`)
+- **Rust toolchain** (`cargo` / `rustc 1.92+`) to build the native `herdr-omnidiff` binary
+- **[`omnidiff`](https://github.com/ivankovic/omnidiff)** (`0.3.0+`, optional but strongly recommended for AST, picture, and archive diffs):
+  ```bash
+  # macOS / Linux via Homebrew
+  brew install ivankovic/tap/omnidiff
 
-## Install
+  # Or from source via Cargo
+  cargo install --locked omnidiff
+  ```
+
+---
+
+## Installation
+
+Clone this repository and run the installer:
 
 ```bash
+git clone https://github.com/verte21/herdr-omnidiff.git
+cd herdr-omnidiff
 ./install.sh
 ```
 
-What `./install.sh` does:
-1. Builds `target/release/herdr-omnidiff` and installs it to `~/.local/bin/herdr-omnidiff`.
-2. Installs `mods/omnidiff` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/omnidiff` and verifies it with `herdr-app check`.
-3. Clones Herdr's `main` layout into `layouts/main-omnidiff.json` (leaving Herdr's shipped `main.json` untouched) and switches to it.
-4. Binds `cmd-shift-g` to `mod.open:omnidiff` in `keys.json` if `cmd-shift-g` is currently unbound.
+### What `./install.sh` Does (Safely & Non-Destructively)
+1. Compiles `target/release/herdr-omnidiff` and installs it atomically to `~/.local/bin/herdr-omnidiff`.
+2. Installs `mods/omnidiff/` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/omnidiff` and validates it with `herdr-app check`.
+3. Clones your active layout into `layouts/main-omnidiff.json` via `layout.clone` (leaving Herdr's shipped `layouts/main.json` and shipped `mods/changes` completely untouched), swaps the `changes` block to `omnidiff`, switches to `main-omnidiff`, and syncs your active theme via `app.theme`.
+4. Binds `cmd-shift-g` → `mod.open:omnidiff` in `keys.json` **only** if `cmd-shift-g` is currently unbound.
+
+> **Using Remote SSH Spaces?** Herdr runs `exec()` commands on the space's target machine. If you inspect repositories inside a remote SSH space (`hc machine ls`), build/copy `herdr-omnidiff` to `~/.local/bin/herdr-omnidiff` on that remote host as well.
 
 ### Uninstall
 
@@ -46,24 +108,80 @@ What `./install.sh` does:
 ./install.sh --uninstall
 ```
 
-Switches back to `main`, removes `mods/omnidiff`, `layouts/main-omnidiff.json`, and the `cmd-shift-g` binding.
+Switches Herdr back to your previous layout (or `main`), removes `~/.config/herdr-app/mods/omnidiff`, `layouts/main-omnidiff.json`, `data/omnidiff/`, and removes the `cmd-shift-g` shortcut if it still points to `mod.open:omnidiff`.
 
-## Keyboard Shortcuts (when OmniDiff has focus)
+---
 
-| Key | Action |
+## Keyboard & Mouse Reference
+
+### Global Shortcut
+| Shortcut | Action |
 | --- | --- |
-| `j` / `k` or `↓` / `↑` | Next / previous file |
-| `n` / `p` or `]` / `[` | Next / previous hunk |
+| `cmd-shift-g` | Open / close the wide (`94% × 90%`) floating OmniDiff Side-by-Side window |
+
+### Inside OmniDiff (when panel or window is focused)
+| Key / Gesture | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Next / previous changed file |
+| `n` / `p` or `]` / `[` (or `Alt+↓` / `Alt+↑`) | Next / previous hunk (pinned `< 1/N >` stepper) |
 | `s` / `S` | Stage active hunk / Stage entire file |
 | `u` / `U` | Unstage active hunk / Unstage entire file |
 | `x` | Revert active hunk in working tree (saved to Undo journal) |
-| `z` | Undo last hunk revert or file discard |
-| `v` / Right-click | Toggle `✓ Reviewed` on active hunk |
+| `z` | Undo most recent hunk revert or file discard (up to 25 snapshots) |
+| `v` or **Right-Click row** | Toggle `✓ Reviewed` on active hunk |
 | `m` | Jump to moved (`⇄`) counterpart hunk |
-| `Tab` | Toggle Unified / Side-by-Side Split view |
-| `w` | Toggle Soft Line Wrap vs horizontal scroll |
-| `←` / `→` or `h` / `l` | Pan diff horizontally (`0` / `$` for start / end of line) |
-| `b` | Collapse / expand file list |
-| `t` | Open current diff or repo review in interactive `omnidiff` TUI |
+| `Tab` | Cycle Unified / Side-by-Side Split view |
+| `w` | Toggle Soft Line Wrap vs horizontal scrolling |
+| `←` / `→` or `h` / `l` (`Shift` for fast pan) | Scroll code horizontally (`0` / `Home` = start, `$` / `End` = end) |
+| **2-finger swipe** or `Shift` + **Wheel** | Smooth horizontal pan with sticky line-number gutters |
+| `b` | Collapse / expand file list sidebar |
+| `t` | Open current file or repo review in interactive `omnidiff` TUI |
 | `r` | Refresh Git status |
-| `Esc` | Blur commit input or close floating OmniDiff window |
+| `Esc` | Blur commit message input, or close floating OmniDiff window |
+
+---
+
+## Files & Privacy
+
+`herdr-omnidiff` runs **100% locally** and makes **zero network requests**.
+
+| Path | Purpose |
+| --- | --- |
+| `~/.local/bin/herdr-omnidiff` | Native Rust diff/staging CLI backend |
+| `~/.config/herdr-app/mods/omnidiff/` | GPUI mod (`main.js`, `mod.json`, 14 vector icons) |
+| `~/.config/herdr-app/layouts/main-omnidiff.json` | Personal cloned layout routing the `changes` panel to `omnidiff` |
+| `~/.config/herdr-app/data/omnidiff/` | Mod-private review state, 25-entry Undo journal, AST diff cache, and generated `tui-config.toml` |
+
+Herdr's shipped files (`layouts/main.json`, `mods/changes`, `icons/`, `frame/`, `*.d.ts`, `Herdr.app`) and your personal `~/.config/omnidiff/config.toml` are never modified.
+
+---
+
+## Development & Verification
+
+```bash
+# Run unit & Git-plumbing integration tests
+cargo test
+
+# Lint Rust backend
+cargo clippy --all-targets -- -D warnings
+
+# Reinstall & run Herdr's headless GPUI mod verifier
+./install.sh
+herdr-app check ~/.config/herdr-app/mods/omnidiff
+herdr-app status
+```
+
+Repository layout:
+- `src/` — Rust backend (`main.rs`, `git.rs`, `diff_engine.rs`, `actions.rs`, `state.rs`, `installer.rs`, `types.rs`, `tests.rs`)
+- `mods/omnidiff/` — Herdr GPUI mod (`main.js`, `mod.json`, `icons/*.svg`)
+- `keys.json` & `RECIPE.md` — Herdr community mod sharing manifest and rebuild recipe (`herdr-mod`)
+
+---
+
+## License, Attribution & Upstream Compliance
+
+- **`herdr-omnidiff` (this repository)**: Licensed under the **[MIT License](LICENSE)**.
+- **[Herdr](https://github.com/herdrdev/herdr)**: Licensed under the **Apache License 2.0**. `herdr-omnidiff` follows Herdr's mod & layout guidelines (`layout.clone`, isolated `mods/omnidiff/` assets, bounded `View.close` cleanup, `cx` lifecycle rules, and zero modifications to shipped Herdr files).
+- **[OmniDiff (`ivankovic/omnidiff`)](https://github.com/ivankovic/omnidiff)** by Marko Ivanković: External CLI tool licensed under **`AGPL-3.0-only`** (with an optional paid commercial license via `LICENSE-COMMERCIAL` / GitHub Sponsors for organizations that cannot use AGPL software internally). `herdr-omnidiff` does **not** copy, link against, or redistribute any `omnidiff` source code or binaries; it invokes the user's own locally installed `omnidiff` executable as a separate CLI process over JSON `stdout` (and falls back to MIT/Apache-2.0 `similar` Patience diffing when `omnidiff` is absent).
+
+*`herdr-omnidiff` is an independent community integration and is not affiliated with or endorsed by Herdr or Marko Ivanković.*

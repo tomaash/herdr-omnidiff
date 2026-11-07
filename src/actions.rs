@@ -835,6 +835,72 @@ pub fn commit_changes(cwd: &Path, message: &str, stage_all: bool) -> Result<()> 
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct TuiCustomPalette {
+    insert_bg: String,
+    delete_bg: String,
+    move_bg: String,
+    update_bg: String,
+    overlay_fg: String,
+    cross_highlight_bg: String,
+    search_bg: String,
+    before_title_fg: String,
+    after_title_fg: String,
+}
+
+fn valid_hex6(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn write_tui_theme_config(app_home: &Path, palette_json: &str) -> Option<PathBuf> {
+    let pal: TuiCustomPalette = serde_json::from_str(palette_json).ok()?;
+    let fields = [
+        &pal.insert_bg,
+        &pal.delete_bg,
+        &pal.move_bg,
+        &pal.update_bg,
+        &pal.overlay_fg,
+        &pal.cross_highlight_bg,
+        &pal.search_bg,
+        &pal.before_title_fg,
+        &pal.after_title_fg,
+    ];
+    if !fields.iter().all(|c| valid_hex6(c)) {
+        return None;
+    }
+
+    let dir = app_home.join("data").join("omnidiff");
+    fs::create_dir_all(&dir).ok()?;
+    let cfg_path = dir.join("tui-config.toml");
+    let toml = format!(
+        "theme = \"Custom\"\n\n\
+         [custom_palette]\n\
+         insert_bg = \"{}\"\n\
+         delete_bg = \"{}\"\n\
+         move_bg = \"{}\"\n\
+         update_bg = \"{}\"\n\
+         overlay_fg = \"{}\"\n\
+         cross_highlight_bg = \"{}\"\n\
+         search_bg = \"{}\"\n\
+         before_title_fg = \"{}\"\n\
+         after_title_fg = \"{}\"\n",
+        pal.insert_bg,
+        pal.delete_bg,
+        pal.move_bg,
+        pal.update_bg,
+        pal.overlay_fg,
+        pal.cross_highlight_bg,
+        pal.search_bg,
+        pal.before_title_fg,
+        pal.after_title_fg,
+    );
+    let tmp = dir.join(".tui-config.toml.tmp");
+    fs::write(&tmp, toml).ok()?;
+    fs::rename(&tmp, &cfg_path).ok()?;
+    Some(cfg_path)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_tui_launch(
     cwd: &Path,
     app_home: &Path,
@@ -843,12 +909,19 @@ pub fn prepare_tui_launch(
     old_path: Option<&str>,
     commit_hash: Option<&str>,
     preset: &str,
+    palette_json: Option<&str>,
 ) -> Result<TuiLaunchSpec> {
     let root = repo_root(cwd)?;
     let root_str = root.to_string_lossy().into_owned();
     let bin = crate::git::find_omnidiff_bin().unwrap_or_else(|| "omnidiff".to_string());
 
-    let mut argv = vec![bin];
+    let mut argv = Vec::new();
+    #[cfg(unix)]
+    if let Some(cfg_path) = palette_json.and_then(|j| write_tui_theme_config(app_home, j)) {
+        argv.push("/usr/bin/env".to_string());
+        argv.push(format!("OMNIDIFF_CONFIG={}", cfg_path.display()));
+    }
+    argv.push(bin);
     match preset {
         "minimal" => argv.push("--minimal".to_string()),
         "full" => argv.push("--full".to_string()),

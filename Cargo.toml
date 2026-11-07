@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 description = "Content-aware AST & rich-format diff mod backend for Herdr, powered by OmniDiff"
 license = "MIT"
+repository = "https://github.com/verte21/herdr-omnidiff"
 
 [dependencies]
 anyhow = "1"

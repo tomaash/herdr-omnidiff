@@ -901,3 +901,65 @@ fn combined_raw_numstat_parser_and_ast_cache() {
     crate::actions::cleanup_scratch(home).unwrap();
     assert!(!home.join("data/omnidiff/scratch").exists());
 }
+
+#[test]
+fn theme_inheritance_and_tui_custom_palette_work() {
+    let (repo, app) = init_sample_repo();
+    let root = repo.path();
+    let home = app.path();
+
+    let state_dir = home.join("layouts").join(".state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        home.join("settings.json"),
+        r#"{ "appearance": "dark" }"#,
+    )
+    .unwrap();
+    fs::write(
+        state_dir.join("main-todos.json"),
+        r#"{ "theme": { "light": "paper", "dark": "tokyo-night-storm" } }"#,
+    )
+    .unwrap();
+    fs::write(state_dir.join("main-omnidiff.json"), r#"{ "nodes": {} }"#).unwrap();
+
+    assert_eq!(
+        crate::installer::detect_theme_to_sync(home, None, "main-todos").as_deref(),
+        Some("tokyo-night-storm")
+    );
+
+    // Once main-omnidiff has its own explicit theme pick, keep it when not switching from another layout
+    fs::write(
+        state_dir.join("main-omnidiff.json"),
+        r#"{ "theme": { "light": "paper", "dark": "catppuccin-mocha" } }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::installer::detect_theme_to_sync(home, None, "main-todos"),
+        None
+    );
+    // Switching fresh from another active layout adopts that layout's theme
+    assert_eq!(
+        crate::installer::detect_theme_to_sync(home, Some("main-todos"), "main-todos").as_deref(),
+        Some("tokyo-night-storm")
+    );
+
+    let palette_json = r##"{"insert_bg":"#2c3944","delete_bg":"#362d41","move_bg":"#30314b","update_bg":"#2c334e","overlay_fg":"#c0caf5","cross_highlight_bg":"#3d59a1","search_bg":"#3d59a1","before_title_fg":"#f7768e","after_title_fg":"#93ce9d"}"##;
+    let spec = crate::actions::prepare_tui_launch(
+        root,
+        home,
+        "all",
+        None,
+        None,
+        None,
+        "minimal",
+        Some(palette_json),
+    )
+    .unwrap();
+    let cfg_path = home.join("data").join("omnidiff").join("tui-config.toml");
+    assert!(cfg_path.is_file());
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_text.contains("theme = \"Custom\""));
+    assert!(cfg_text.contains("insert_bg = \"#2c3944\""));
+    #[cfg(unix)]
+    assert!(spec.argv.iter().any(|a| a.starts_with("OMNIDIFF_CONFIG=")));
+}

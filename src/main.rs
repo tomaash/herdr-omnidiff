@@ -280,6 +280,7 @@ fn run() -> Result<()> {
             let old_path = args.str_opt("old-path");
             let commit_hash = args.str_opt("commit");
             let preset = args.str_opt("preset").unwrap_or("minimal");
+            let palette = args.str_opt("palette");
             let spec = actions::prepare_tui_launch(
                 &cwd,
                 &app_home,
@@ -288,6 +289,7 @@ fn run() -> Result<()> {
                 old_path,
                 commit_hash,
                 preset,
+                palette,
             )?;
             println!("{}", serde_json::to_string(&spec)?);
         }
