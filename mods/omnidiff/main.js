@@ -418,7 +418,7 @@ export default class OmniDiffMod extends View {
     this.sidebarCollapsed = false;
     this.scope = "all"; // "all" | "unstaged" | "staged" | "commits"
     this.viewPref = "auto"; // "auto" | "unified" | "split"
-    this.preset = "default"; // "default" | "minimal" | "full"
+    this.preset = "minimal"; // "minimal" | "full" | "default"
     this.wrapLines = false;
     try {
       this.wrapLines = localStorage.getItem(WRAP_STORAGE_KEY) === "1";
@@ -3518,7 +3518,7 @@ export default class OmniDiffMod extends View {
           .text_size(10.5)
           .whitespace_nowrap()
           .text_color(t.muted)
-          .tooltip("Cycle OmniDiff render preset (Default / Minimal / Full)")
+          .tooltip("Cycle OmniDiff render preset (Minimal / Full / Auto)")
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {

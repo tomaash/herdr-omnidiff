@@ -151,7 +151,7 @@ fn run() -> Result<()> {
             let path = args.str_req("path")?;
             let old_path = args.str_opt("old-path");
             let commit_hash = args.str_opt("commit");
-            let preset = args.str_opt("preset").unwrap_or("default");
+            let preset = args.str_opt("preset").unwrap_or("minimal");
             let context_lines = args.usize_or("context", 3);
             let expanded_folds: HashSet<String> = args
                 .str_opt("expand")
@@ -279,7 +279,7 @@ fn run() -> Result<()> {
             let path = args.str_opt("path");
             let old_path = args.str_opt("old-path");
             let commit_hash = args.str_opt("commit");
-            let preset = args.str_opt("preset").unwrap_or("default");
+            let preset = args.str_opt("preset").unwrap_or("minimal");
             let spec = actions::prepare_tui_launch(
                 &cwd,
                 &app_home,
