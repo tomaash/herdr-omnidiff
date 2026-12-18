@@ -1243,7 +1243,12 @@ export default class OmniDiffMod extends View {
   // The repo the terminal itself is in, if it is one of the changed ones.
   ownRepo() {
     const { cwd } = this.scanRoot();
-    return this.changedRepos().find((r) => cwd === r.cwd || cwd.startsWith(r.cwd + "/")) ?? null;
+    // The closest one: a worktree under .claude/worktrees/ is inside its main repo's folder too.
+    return (
+      this.changedRepos()
+        .filter((r) => cwd === r.cwd || cwd.startsWith(r.cwd + "/"))
+        .sort((x, y) => y.cwd.length - x.cwd.length)[0] ?? null
+    );
   }
 
   // Single-repo use stays exactly as before: no picker when the only change is
