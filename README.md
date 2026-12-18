@@ -39,7 +39,7 @@ An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[H
   - **Docked Workspace Panel**: Sits in the right `Changes` slot of `main-omnidiff` (`460px` default, resizable `300px`–`1600px`), automatically switching from Unified to lockstep Side-by-Side Split once the diff pane reaches `920px`.
   - **Wide Shortcut Window (`cmd-shift-g`)**: Opens a draggable `94% × 90%` Side-by-Side review window over any layout.
 - **Zero-Clip Long Lines**: Sticky line-number gutters with synchronized horizontal trackpad/wheel scrolling, a draggable bottom scrollbar, keyboard panning (`←`/`→`, `h`/`l`, `0`/`$`), and a 1-click / `w` **Soft Line Wrap** toggle.
-- **Folder Mode (several repos & worktrees)**: Open a terminal in a folder that holds several repositories—or a repo with agent worktrees (`.claude/worktrees/*`, `_worktrees/*`, anywhere `git worktree list` knows)—and a `repo › branch` chooser in the header lists every one with uncommitted changes, so you can review them all from one panel.
+- **Folder Mode (several repos & worktrees)**: Open a terminal in a folder that holds several repositories—or a repo with agent worktrees (`.claude/worktrees/*`, `_worktrees/*`, anywhere `git worktree list` knows)—and a `repo › branch` chooser in the header groups open changes and recently committed work. Expand **All repositories** to browse the rest.
 - **Native Herdr Theme Synchronization**:
   - Inherits your active Herdr layout theme on install and reacts live to `app.theme` switches (Tokyo Night, Catppuccin, Paper, Atom One, etc.).
   - Blends row/span diff highlights and code syntax token colors directly against Herdr's `theme()` and `settings().dark`.
@@ -47,15 +47,19 @@ An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[H
 
 ### Folder Mode
 
-OmniDiff follows the focused terminal's folder. When that folder holds more than one changed repository or worktree, the branch chip next to the title becomes a `repo › branch ▾` chooser (`+N` says how many others have changes):
+OmniDiff follows the focused terminal. Click the `repo › branch ▾` chip or press `g` to switch checkouts. The `+N` badge counts other checkouts with open changes. Outside a repository the panel itself shows the chooser. Use ↑/↓ and Enter to pick a row, or Esc to close the popover.
 
-- **What it finds**: the repository the terminal is in, every repository up to three levels below it (hidden folders, symlinks, `node_modules`, `target`, `dist`, `build`, `vendor` and `Pods` are skipped), and every worktree of each of them, wherever it lives (`git worktree list`). Only the ones with uncommitted changes are listed, with their file counts.
-- **The chooser**: click the chip or press `g`. Main repositories are listed with their worktrees under them, each with its branch and file count; `↑`/`↓` and `Enter` pick, `Esc` closes. A key can open it too: `"alt-g": "omnidiff:repo_menu"` in `keys.json`.
-- **Header**: one line when the chip and the buttons fit side by side; in a narrower panel the buttons move to a second line.
-- **Picking**: switches the whole panel to that repository. OmniDiff remembers the last pick per folder and otherwise opens the repository you are standing in. Switching is blocked while a commit message or AI comment draft is open.
-- **Out of the way**: plain single-repo use looks exactly as before—the chooser only shows when there is somewhere else to go, and a folder with nothing changed just says so.
-- **Fresh**: rescans every 30 s and on Refresh (`r`); the scan is lock-free (`git --no-optional-locks status`) and also runs on remote machines.
-- **CLI**: `herdr-omnidiff api scan --cwd <dir> [--depth N]` prints the same list as JSON.
+- **Open changes** groups repositories and worktrees with uncommitted files. Select one to review its working tree.
+- **Recently committed** shows clean checkouts whose HEAD was committed in the last hour, newest first. Select one to review that commit. The time comes from Git’s committer timestamp, so a checkout or pull alone does not reset the clock.
+- **All repositories** expands to include every discovered checkout, even those without a first commit. Select one to see its working tree.
+
+OmniDiff looks in the enclosing repository, up to three directory levels below the terminal, and in linked Git worktrees wherever they live. It skips hidden folders, symlinks, `node_modules`, `target`, `dist`, `build`, `vendor` and `Pods` during directory traversal. Scans run every 30 seconds and on refresh (`r`). Finish any commit message or AI draft before switching checkouts.
+
+Run `herdr-omnidiff api scan --cwd <dir> [--depth N]` for changed checkouts as JSON. Add `--all` for clean checkouts and their latest commit metadata.
+
+### Reviewing commits
+
+On a clean working tree, **Review commit** opens the latest commit regardless of its age. Use **Commits ▾** after **Staged** to choose among the last 30 commits. The selected hash replaces the dropdown label. File changes are read-only and Ask AI stays available. A new commit or edit updates the working tree counts while you keep reviewing the selected commit. Click **All**, **Unstaged** or **Staged** to return to live changes.
 
 ---
 

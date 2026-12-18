@@ -99,7 +99,7 @@ fn run() -> Result<()> {
                herdr-omnidiff install [--repo <dir>] [--app-home <dir>]\n  \
                herdr-omnidiff uninstall [--app-home <dir>]\n  \
                herdr-omnidiff api <command> [--cwd <dir>] [--app-home <dir>] [options...]\n  \
-               herdr-omnidiff api scan --cwd <dir> [--depth N]   (changed repos & worktrees below <dir>)"
+               herdr-omnidiff api scan --cwd <dir> [--depth N] [--all]   (include clean checkouts with --all)"
         );
         return Ok(());
     }

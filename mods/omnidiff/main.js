@@ -1294,6 +1294,7 @@ export default class OmniDiffMod extends View {
     this.watchRootKey = key;
     this.showAllRepos = false;
     this.scope = "all";
+    this.selectedCommit = null;
     this.workspaceRepo = null;
     this.repos = [];
     this.scannedRootKey = null;
@@ -1332,7 +1333,7 @@ export default class OmniDiffMod extends View {
         } else if (!this.busy && !this.pendingOps) {
           const changed = this.changedRepos();
           const pick = changed.find(r => r.cwd === shared(`omnidiff.lastRepo:${key}`)) ??
-            this.ownRepo() ?? (changed.length === 1 ? changed[0] : null);
+            this.ownRepo() ?? (repos.length === 1 ? changed[0] : null);
           if (pick && pick !== this.ownRepo()) this.chooseRepo(pick, cx);
         }
       } catch (_) {
@@ -1353,9 +1354,12 @@ export default class OmniDiffMod extends View {
       return;
     }
     this.repoMenuOpen = false;
+    this.showAllRepos = false;
     setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
     this.workspaceRepo = repo;
     this.scope = recent ? "commits" : "all";
+    this.lineSelection = null;
+    this.expandedFolds.clear();
     this.selectedCommit = null;
     this.reviewCommit = null;
     this.commitFiles = [];
@@ -1692,7 +1696,7 @@ export default class OmniDiffMod extends View {
 
   sidebarWidth() {
     if (!this.isWide() || this.sidebarCollapsed) return 0;
-    return this.size.width >= 980 ? 276 : 258;
+    return this.size.width >= 980 ? 298 : 284;
   }
 
   diffPaneWidth() {
@@ -1851,14 +1855,6 @@ export default class OmniDiffMod extends View {
     }
   }
 
-  commitsArg() {
-    return "1";
-  }
-
-  mergeStatus(st) {
-    this.status = st;
-  }
-
   markWatchSuppression(ms = 650, path = null) {
     this.suppressWatchUntil = Date.now() + ms;
     this.suppressedPath = path;
@@ -1882,9 +1878,9 @@ export default class OmniDiffMod extends View {
     const loc = this.location();
     if (!loc.cwd) return;
     try {
-      const st = await this.api("status", ["--commits", this.commitsArg()], loc);
-      if (JSON.stringify(this.location()) !== this.contextKey) return;
-      this.mergeStatus(st);
+      const st = await this.api("status", ["--commits", "1"], loc);
+      if (JSON.stringify(loc) !== this.contextKey) return;
+      this.status = st;
       if (this.scope !== "commits" && this.selectedPath) {
         const list = this.activeFiles();
         if (!list.some((f) => f.path === this.selectedPath)) {
@@ -1965,7 +1961,7 @@ export default class OmniDiffMod extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await this.api("status", ["--commits", this.commitsArg()], loc);
+        const st = await this.api("status", ["--commits", "1"], loc);
         if (
           JSON.stringify(this.location()) !== locKey ||
           this.busy ||
@@ -1974,7 +1970,7 @@ export default class OmniDiffMod extends View {
         ) {
           return;
         }
-        this.mergeStatus(st);
+        this.status = st;
         this.error = null;
         this.watchRepo(st.root, loc.on, cx);
 
@@ -2033,7 +2029,7 @@ export default class OmniDiffMod extends View {
 
   async selectCommit(hash, cx, silent = false) {
     const seq = ++this.reqSeq;
-    this.loadingDiff = false;
+    this.loadingDiff = true;
     this.commitFiles = [];
     this.expandedFolds.clear();
     this.banner = null;
@@ -2047,13 +2043,15 @@ export default class OmniDiffMod extends View {
     try {
       const res = await this.api("commit-files", ["--hash", hash]);
       if (seq !== this.reqSeq || this.scope !== "commits") return;
+      this.loadingDiff = false;
       this.commitFiles = res.files ?? [];
       if (this.commitFiles.length > 0) {
         this.selectedPath = this.commitFiles[0].path;
-        await this.loadDiff(this.selectedPath, cx, true);
+        await this.loadDiff(this.selectedPath, cx, false);
       }
     } catch (e) {
       if (seq !== this.reqSeq) return;
+      this.loadingDiff = false;
       this.banner = `Commit load error: ${e?.message ?? e}`;
     }
     cx.notify();
@@ -2161,17 +2159,12 @@ export default class OmniDiffMod extends View {
     this.expandedFolds.clear();
     this.banner = null;
     cx.spawn(async (cx) => {
-      if (nextScope === "commits") {
-        const first = this.status?.commits?.[0]?.hash;
-        if (first) await this.selectCommit(first, cx, true);
-      } else {
-        const list = this.activeFiles();
-        if (list.length > 0) {
-          this.selectedPath = (
-            (nextScope === "all" ? list.find((f) => f.unstaged_part) : null) ?? list[0]
-          ).path;
-          await this.loadDiff(this.selectedPath, cx, false);
-        }
+      const list = this.activeFiles();
+      if (list.length > 0) {
+        this.selectedPath = (
+          (nextScope === "all" ? list.find((f) => f.unstaged_part) : null) ?? list[0]
+        ).path;
+        await this.loadDiff(this.selectedPath, cx, false);
       }
       cx.notify();
     });
@@ -2795,8 +2788,8 @@ export default class OmniDiffMod extends View {
       targetPath = null,
     } = meta;
     const loc = this.location();
-    const st = await this.api("status", ["--commits", this.commitsArg()], loc);
-    this.mergeStatus(st);
+    const st = await this.api("status", ["--commits", "1"], loc);
+    this.status = st;
     if (this.scope !== "commits") {
       const list = this.activeFiles();
       const stillEntry = prevSelected ? list.find((f) => f.path === prevSelected) : null;
@@ -4777,8 +4770,10 @@ export default class OmniDiffMod extends View {
 
   review(hash, cx) {
     this.setHistory(false, cx);
-    this.scope = "commits";
-    cx.spawn(async (cx) => { await this.selectCommit(hash, cx); });
+    cx.spawn(async (cx) => {
+      this.scope = "commits";
+      await this.selectCommit(hash, cx);
+    });
   }
 
   historyMenu(t) {
@@ -4951,7 +4946,7 @@ export default class OmniDiffMod extends View {
               )
           : null;
 
-    const sidebarW = this.size.width >= 980 ? 276 : 258;
+    const sidebarW = this.sidebarWidth();
 
     return v_flex()
       .when(fullHeight, (el) =>
@@ -5008,7 +5003,7 @@ export default class OmniDiffMod extends View {
                       ? "Scanning repository…"
                       : this.scope === "staged"
                         ? "Nothing staged in index"
-                        : this.scope === "commits" ? "No files in this commit"
+                        : this.scope === "commits" ? (this.loadingDiff ? "Loading commit…" : "No files in this commit")
                         : this.scope === "unstaged" ? "Nothing unstaged" : "Working tree clean")
                 )
             )
@@ -5027,7 +5022,7 @@ export default class OmniDiffMod extends View {
       : files.length
         ? "Select file"
         : "Clean";
-    const scopes = ["all", "unstaged", "staged", "commits"];
+    const scopes = ["all", "unstaged", "staged"];
     const scopeLabel =
       this.scope === "all"
         ? `All (${this.status?.all?.length ?? 0})`
@@ -5035,7 +5030,7 @@ export default class OmniDiffMod extends View {
           ? `Unstaged (${this.status?.unstaged?.length ?? 0})`
           : this.scope === "staged"
             ? `Staged (${this.status?.staged?.length ?? 0})`
-            : "Commits";
+            : "← All";
 
     return h_flex()
       .h(29)
@@ -5061,7 +5056,7 @@ export default class OmniDiffMod extends View {
           .text_size(10.5)
           .whitespace_nowrap()
           .text_color(t.muted)
-          .tooltip("Cycle scope (All / Unstaged / Staged / Commits)")
+          .tooltip("Cycle working tree scopes (All / Unstaged / Staged)")
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {
@@ -5070,6 +5065,7 @@ export default class OmniDiffMod extends View {
           })
           .child(scopeLabel)
       )
+      .child(this.historyMenu(t))
       .when(files.length > 0, (el) =>
         el
           .child(
@@ -6190,7 +6186,7 @@ export default class OmniDiffMod extends View {
 
     const aiComposer = this.renderAiComposer(t, pal);
 
-    // Folder mode: the terminal is not in a repository, so offer the changed ones below it.
+    // Outside a repository the chooser fills the panel.
     if (this.notARepo()) {
       const scanned = this.scannedRootKey === this.rootKey();
       return v_flex()
