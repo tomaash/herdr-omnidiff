@@ -1161,6 +1161,11 @@ export default class OmniDiffMod extends View {
     });
 
     this.repos = [];
+    try {
+      this.stackedH = shared("omnidiff.stackedH") || null;
+    } catch {
+      this.stackedH = null;
+    }
     this.binPath = !BIN.startsWith("@") ? BIN : `${home()}/.local/bin/herdr-omnidiff`;
 
     if (window()) {
@@ -1440,6 +1445,40 @@ export default class OmniDiffMod extends View {
     if (this.scope === "staged") return this.status.staged ?? [];
     if (this.scope === "commits") return this.commitFiles ?? [];
     return this.status.all ?? [];
+  }
+
+  // Narrow layout stacks the file list above the diff. Its height fits the files
+  // (at least 160 px, at most 45 % of the panel, leaving 160 px for the diff),
+  // and the handle below it lets the user drag it; double-click goes back to auto.
+  stackedListHeight(count) {
+    const total = Math.max(240, this.size.height || 0);
+    const max = Math.max(140, total - 160);
+    if (this.stackedH) return Math.max(90, Math.min(max, this.stackedH));
+    const natural = 31 + 30 + count * 28 + 8;
+    return Math.max(Math.min(160, max), Math.min(natural, Math.round(total * 0.45), max));
+  }
+
+  stackHandle(t, count) {
+    return div()
+      .id("stack-resize")
+      .w_full()
+      .h(6)
+      .flex_none()
+      .cursor_row_resize()
+      .bg(this.stackDrag ? t.accent : t.background)
+      .hover((st) => st.bg(t.border))
+      .on_mouse_down("left", (e, cx) => {
+        this.stackDrag = { y: e.position.y, h: this.stackedListHeight(count) };
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .on_click((e, cx) => {
+        if (e.click_count === 2) {
+          this.stackedH = null;
+          setShared("omnidiff.stackedH", null);
+          cx.notify();
+        }
+      });
   }
 
   isWide() {
@@ -4635,7 +4674,6 @@ export default class OmniDiffMod extends View {
           : null;
 
     const sidebarW = this.size.width >= 980 ? 276 : 258;
-    const maxStackedH = Math.max(96, Math.min(200, Math.round(this.size.height * 0.3)));
 
     return v_flex()
       .when(fullHeight, (el) =>
@@ -4645,7 +4683,7 @@ export default class OmniDiffMod extends View {
         el
           .w_full()
           .flex_none()
-          .h(Math.min(maxStackedH, Math.max(76, files.length * 28 + 44)))
+          .h(this.stackedListHeight(files.length))
           .border_b(1)
           .border_color(t.border)
       )
@@ -5930,6 +5968,17 @@ export default class OmniDiffMod extends View {
         }
       })
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .on_window_mouse_move((e, cx) => {
+        if (!this.stackDrag) return;
+        if (e.pressed_button !== "left") {
+          this.stackDrag = null;
+          setShared("omnidiff.stackedH", this.stackedH ?? null);
+          cx.notify();
+          return;
+        }
+        this.stackedH = Math.round(this.stackDrag.h + (e.position.y - this.stackDrag.y));
+        cx.notify();
+      })
       .when(this.showPicker(), (el) => el.child(this.workspaceList(t)))
       .child(this.renderHeader(t, pal))
       .child(
@@ -5941,6 +5990,9 @@ export default class OmniDiffMod extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .when(!this.sidebarCollapsed, (el) =>
             el.child(this.renderSidebarOrList(t, pal, wide))
+          )
+          .when(!wide && !this.sidebarCollapsed, (el) =>
+            el.child(this.stackHandle(t, this.activeFiles().length))
           )
           .child(this.renderDiffPane(t, pal))
       )
