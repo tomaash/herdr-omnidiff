@@ -1160,6 +1160,7 @@ export default class OmniDiffMod extends View {
       cx.notify();
     });
 
+    this.repos = [];
     this.binPath = !BIN.startsWith("@") ? BIN : `${home()}/.local/bin/herdr-omnidiff`;
 
     if (window()) {
@@ -1172,6 +1173,8 @@ export default class OmniDiffMod extends View {
 
       this.binPromise = this.resolveBin();
       this.listenCommands(cx);
+      this.followRoot(cx);
+      cx.timer.every(30000, (cx) => this.scanWorkspace(cx));
       this.refreshStatus(cx);
       cx.timer.every(10000, (cx) => {
         if (!this.busy && this.pendingOps === 0 && !this.loadingStatus) {
@@ -1201,12 +1204,142 @@ export default class OmniDiffMod extends View {
     return null;
   }
 
+  // ── Folder mode ─────────────────────────────────────────────────────────
+  // The terminal's folder may hold several repositories and worktrees. `api scan`
+  // lists the changed ones; the picker switches the panel between them.
+
+  scanRoot() {
+    const { cwd, on } = currentLocation();
+    return { cwd: (cwd || "").replace(/\/+$/, ""), on };
+  }
+
+  rootKey() {
+    const { cwd, on } = this.scanRoot();
+    return `${on ?? ""}:${cwd}`;
+  }
+
+  changedRepos() {
+    return this.repos.filter((r) => r.cwd);
+  }
+
+  // The repo the terminal itself is in, if it is one of the changed ones.
+  ownRepo() {
+    const { cwd } = this.scanRoot();
+    return this.changedRepos().find((r) => cwd === r.cwd || cwd.startsWith(r.cwd + "/")) ?? null;
+  }
+
+  // Single-repo use stays exactly as before: no picker when the only change is
+  // in the repo the terminal is in.
+  showPicker() {
+    const rows = this.changedRepos();
+    if (!rows.length) return false;
+    return !(rows.length === 1 && this.ownRepo() === rows[0]);
+  }
+
+  notARepo() {
+    return !this.workspaceRepo && /not a git repository/.test(this.error ?? "");
+  }
+
+  location() {
+    const loc = currentLocation();
+    return this.workspaceRepo ? { cwd: this.workspaceRepo.cwd, on: loc.on } : loc;
+  }
+
+  followRoot(cx) {
+    const key = this.rootKey();
+    if (key === this.watchRootKey) return;
+    this.watchRootKey = key;
+    this.workspaceRepo = null;
+    this.repos = [];
+    this.scannedRootKey = null;
+    this.pickerOpen = false;
+    this.scanWorkspace(cx);
+  }
+
+  scanWorkspace(cx) {
+    const root = this.scanRoot();
+    if (this.scanning || !root.cwd) return;
+    const key = this.rootKey();
+    this.scanning = true;
+    cx.spawn(async (cx) => {
+      try {
+        const rows = await this.api("scan", [], root);
+        if (key !== this.rootKey()) return;
+        this.repos = Array.isArray(rows) ? rows : [];
+        this.scannedRootKey = key;
+        this.scanError = false;
+        const changed = this.changedRepos();
+        if (this.workspaceRepo && !this.showPicker() && !this.busy && !this.pendingOps) {
+          // Nothing left to pick from: fall back to the terminal's own folder.
+          this.workspaceRepo = null;
+          this.pickerOpen = false;
+        }
+        if (!this.workspaceRepo && !this.busy && !this.pendingOps) {
+          const pick =
+            changed.find((r) => r.cwd === shared(`omnidiff.lastRepo:${key}`)) ??
+            this.ownRepo() ??
+            (changed.length === 1 ? changed[0] : null);
+          if (pick && pick !== this.ownRepo()) this.chooseRepo(pick, cx);
+        }
+      } catch (_) {
+        this.scanError = true;
+      } finally {
+        this.scanning = false;
+        cx.notify();
+      }
+    });
+  }
+
+  chooseRepo(repo, cx) {
+    if (!repo.cwd || this.busy || this.pendingOps || this.loadingDiff || this.loadingStatus) return;
+    if (this.commitMessage || this.askOpen || this.aiQueue.length) {
+      this.banner = "Finish your draft before switching repositories";
+      cx.notify();
+      return;
+    }
+    this.pickerOpen = false;
+    setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
+    this.workspaceRepo = repo;
+    this.scope = "all";
+    this.reqSeq++;
+    this.refreshStatus(cx);
+    cx.notify();
+  }
+
+  workspaceList(t) {
+    const rows = this.changedRepos();
+    const open = !this.workspaceRepo || this.pickerOpen;
+    const current = this.workspaceRepo ?? this.ownRepo();
+    const title = current ? current.name : "Choose a changed repository";
+    return v_flex().flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().px(10).h(32).items_center().gap(10)
+        .child(div().id("choose-repo").flex_1().min_w(0).truncate().text_size(13)
+          .text_color(t.accent).cursor_pointer().on_click((_e, cx) => {
+            this.pickerOpen = !open;
+            if (!open) this.scanWorkspace(cx);
+            cx.notify();
+          }).child((open ? "▾  " : "▸  ") + title))
+        .when(open, (el) => el.child(div().id("rescan").text_size(12).text_color(t.accent).cursor_pointer()
+          .on_click((_e, cx) => this.scanWorkspace(cx)).child(this.scanning ? "Scanning…" : "Refresh"))))
+      .when(open, (el) => el
+        .child(div().px(10).py(4).text_size(11).text_color(t.dim)
+          .child(this.scanError ? "Scan failed · retry with Refresh" : `${rows.length} changed repos · files per repo` +
+            (this.repos.length > rows.length ? ` · ${this.repos.length - rows.length} unavailable` : "")))
+        .child(v_flex().id("workspace-repos").h(Math.min(288, rows.length * 26)).overflow_y_scrollbar()
+          .children(rows.map((r) => h_flex().id("repo-" + r.cwd).h(26).flex_none().px(12).gap(8).items_center()
+            .bg(r.cwd === current?.cwd ? t.raised : t.background)
+            .cursor_pointer().hover((st) => st.bg(t.raised)).on_click((_e, cx) => this.chooseRepo(r, cx))
+            .child(div().w(60).text_size(11).text_color(r.kind === "Worktree" ? t.accent : t.dim).child(r.kind || ""))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.name + (r.kind === "Worktree" ? "  ·  " + r.primary : "")))
+            .child(div().text_size(12).text_color(t.dim).child(String(r.count)))))));
+  }
+
   async api(sub, args = [], loc = null) {
     const bin = await this.binPromise;
     if (!bin) {
       throw new Error("herdr-omnidiff binary not found (~/.local/bin/herdr-omnidiff)");
     }
-    const { cwd, on } = loc ?? currentLocation();
+    const { cwd, on } = loc ?? this.location();
     const fullArgs = ["api", sub, "--app-home", appHome()];
     if (cwd) fullArgs.push("--cwd", cwd);
     fullArgs.push(...args);
@@ -1510,11 +1643,11 @@ export default class OmniDiffMod extends View {
   }
 
   async syncStatusOnly(cx) {
-    const loc = currentLocation();
+    const loc = this.location();
     if (!loc.cwd) return;
     try {
       const st = await this.api("status", ["--commits", this.commitsArg()], loc);
-      if (JSON.stringify(currentLocation()) !== this.contextKey) return;
+      if (JSON.stringify(this.location()) !== this.contextKey) return;
       this.mergeStatus(st);
       if (this.scope !== "commits" && this.selectedPath) {
         const list = this.activeFiles();
@@ -1548,7 +1681,7 @@ export default class OmniDiffMod extends View {
 
   refreshStatus(cx, quiet = false, watchHint = null) {
     if (!window()) return;
-    const loc = currentLocation();
+    const loc = this.location();
     const locKey = JSON.stringify(loc);
     const switchedContext = locKey !== this.contextKey;
     if (switchedContext) {
@@ -1593,7 +1726,7 @@ export default class OmniDiffMod extends View {
       try {
         const st = await this.api("status", ["--commits", this.commitsArg()], loc);
         if (
-          JSON.stringify(currentLocation()) !== locKey ||
+          JSON.stringify(this.location()) !== locKey ||
           this.busy ||
           this.pendingOps > 0 ||
           mutSeq !== this.mutationSeq
@@ -1645,7 +1778,7 @@ export default class OmniDiffMod extends View {
           }
         }
       } catch (e) {
-        if (JSON.stringify(currentLocation()) === locKey) {
+        if (JSON.stringify(this.location()) === locKey) {
           this.error = String(e?.message ?? e);
           this.status = null;
           this.diff = null;
@@ -2024,14 +2157,14 @@ export default class OmniDiffMod extends View {
 
   ensureKnownAgents(cx) {
     if (!window()) return;
-    const { on } = currentLocation();
+    const { on } = this.location();
     const mKey = on ?? "__local__";
     if (this.knownAgentsMachineKey === mKey || this.loadingKnownAgents) return;
     this.loadingKnownAgents = true;
     cx.spawn(async (cx) => {
       try {
         const list = await knownAgents(on ? { on } : undefined);
-        if ((currentLocation().on ?? "__local__") === mKey) {
+        if ((this.location().on ?? "__local__") === mKey) {
           this.knownAgentLaunchers = (list ?? []).filter(
             (p) => p.installed && Array.isArray(p.run) && p.run.length > 0
           );
@@ -2287,7 +2420,7 @@ export default class OmniDiffMod extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const loc = currentLocation();
+        const loc = this.location();
         let launcher = choice?.launcher ?? this.knownAgentLaunchers[0] ?? null;
         if (!launcher) {
           try {
@@ -2412,7 +2545,7 @@ export default class OmniDiffMod extends View {
       prevIdx = -1,
       targetPath = null,
     } = meta;
-    const loc = currentLocation();
+    const loc = this.location();
     const st = await this.api("status", ["--commits", this.commitsArg()], loc);
     this.mergeStatus(st);
     if (this.scope !== "commits") {
@@ -3006,6 +3139,7 @@ export default class OmniDiffMod extends View {
         break;
       case "r":
         this.refreshStatus(cx);
+        this.scanWorkspace(cx);
         cx.stop_propagation();
         break;
       case "escape": {
@@ -5183,9 +5317,10 @@ export default class OmniDiffMod extends View {
         )
       )
       .child(
-        iconBtn("btn-refresh", "refresh", "Refresh status (r)", (cx) =>
-          this.refreshStatus(cx)
-        )
+        iconBtn("btn-refresh", "refresh", "Refresh status (r)", (cx) => {
+          this.refreshStatus(cx);
+          this.scanWorkspace(cx);
+        })
       )
       .when(Boolean(overlayId), (el) =>
         el.child(
@@ -5737,7 +5872,8 @@ export default class OmniDiffMod extends View {
   }
 
   render(cx) {
-    if (window() && JSON.stringify(currentLocation()) !== this.contextKey && !this.loadingStatus) {
+    if (window()) this.followRoot(cx);
+    if (window() && JSON.stringify(this.location()) !== this.contextKey && !this.loadingStatus) {
       this.refreshStatus(cx, true);
     }
 
@@ -5746,6 +5882,31 @@ export default class OmniDiffMod extends View {
     const wide = this.isWide();
 
     const aiComposer = this.renderAiComposer(t, pal);
+
+    // Folder mode: the terminal is not in a repository, so offer the changed ones below it.
+    if (this.notARepo()) {
+      const scanned = this.scannedRootKey === this.rootKey();
+      return v_flex()
+        .size_full()
+        .bg(t.background)
+        .text_color(t.foreground)
+        .child(
+          this.changedRepos().length
+            ? this.workspaceList(t)
+            : div()
+                .px(12)
+                .py(10)
+                .text_size(12)
+                .text_color(t.dim)
+                .child(
+                  this.scanError
+                    ? "Scan failed"
+                    : scanned
+                      ? "No changes in any repository or worktree here"
+                      : "Scanning…"
+                )
+        );
+    }
 
     return v_flex()
       .id("omnidiff-root")
@@ -5769,6 +5930,7 @@ export default class OmniDiffMod extends View {
         }
       })
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
+      .when(this.showPicker(), (el) => el.child(this.workspaceList(t)))
       .child(this.renderHeader(t, pal))
       .child(
         (wide ? h_flex().items_stretch() : v_flex())

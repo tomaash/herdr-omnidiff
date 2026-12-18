@@ -2,6 +2,7 @@ mod actions;
 mod diff_engine;
 mod git;
 mod installer;
+mod scan;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -97,7 +98,8 @@ fn run() -> Result<()> {
              Usage:\n  \
                herdr-omnidiff install [--repo <dir>] [--app-home <dir>]\n  \
                herdr-omnidiff uninstall [--app-home <dir>]\n  \
-               herdr-omnidiff api <command> [--cwd <dir>] [--app-home <dir>] [options...]"
+               herdr-omnidiff api <command> [--cwd <dir>] [--app-home <dir>] [options...]\n  \
+               herdr-omnidiff api scan --cwd <dir> [--depth N]   (changed repos & worktrees below <dir>)"
         );
         return Ok(());
     }
@@ -140,6 +142,11 @@ fn run() -> Result<()> {
             let commits = args.usize_or("commits", 25);
             let resp = load_status(&cwd, &app_home, commits)?;
             println!("{}", serde_json::to_string(&resp)?);
+        }
+        "scan" => {
+            let depth = args.usize_or("depth", scan::DEFAULT_DEPTH);
+            let rows = scan::scan_folder(&cwd, depth);
+            println!("{}", serde_json::to_string(&rows)?);
         }
         "commit-files" => {
             let hash = args.str_req("hash")?;

@@ -39,10 +39,21 @@ An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[H
   - **Docked Workspace Panel**: Sits in the right `Changes` slot of `main-omnidiff` (`460px` default, resizable `300px`–`1600px`), automatically switching from Unified to lockstep Side-by-Side Split once the diff pane reaches `920px`.
   - **Wide Shortcut Window (`cmd-shift-g`)**: Opens a draggable `94% × 90%` Side-by-Side review window over any layout.
 - **Zero-Clip Long Lines**: Sticky line-number gutters with synchronized horizontal trackpad/wheel scrolling, a draggable bottom scrollbar, keyboard panning (`←`/`→`, `h`/`l`, `0`/`$`), and a 1-click / `w` **Soft Line Wrap** toggle.
+- **Folder Mode (several repos & worktrees)**: Open a terminal in a folder that holds several repositories—or a repo with agent worktrees (`.claude/worktrees/*`, `_worktrees/*`, anywhere `git worktree list` knows)—and a picker lists every one with uncommitted changes, so you can review them all from one panel.
 - **Native Herdr Theme Synchronization**:
   - Inherits your active Herdr layout theme on install and reacts live to `app.theme` switches (Tokyo Night, Catppuccin, Paper, Atom One, etc.).
   - Blends row/span diff highlights and code syntax token colors directly against Herdr's `theme()` and `settings().dark`.
   - Generates a matching `[custom_palette]` (`OMNIDIFF_CONFIG`) whenever launching the interactive `omnidiff` TUI—without modifying your `~/.config/omnidiff/config.toml`.
+
+### Folder Mode
+
+OmniDiff follows the focused terminal's folder. When that folder holds more than one changed repository or worktree, a picker bar appears above the toolbar:
+
+- **What it finds**: the repository the terminal is in, every repository up to three levels below it (hidden folders, symlinks, `node_modules`, `target`, `dist`, `build`, `vendor` and `Pods` are skipped), and every worktree of each of them, wherever it lives (`git worktree list`). Only the ones with uncommitted changes are listed, with their file counts.
+- **Picking**: click a row to switch the whole panel to that repository. OmniDiff remembers the last pick per folder and otherwise opens the repository you are standing in. Switching is blocked while a commit message or AI comment draft is open.
+- **Out of the way**: plain single-repo use looks exactly as before—the picker only shows when there is somewhere else to go, and a folder with nothing changed just says so.
+- **Fresh**: rescans every 30 s and on Refresh (`r`); the scan is lock-free (`git --no-optional-locks status`) and also runs on remote machines.
+- **CLI**: `herdr-omnidiff api scan --cwd <dir> [--depth N]` prints the same list as JSON.
 
 ---
 
@@ -54,7 +65,7 @@ flowchart LR
     UI["OmniDiffMod (View)<br/>Virtual List + Sticky Toolbar + Theme Mixer"]
   end
   subgraph Engine["~/.local/bin/herdr-omnidiff (Native Rust)"]
-    API["CLI API<br/>status · diff · stage-chunk · revert-chunk · undo"]
+    API["CLI API<br/>status · scan · diff · stage-chunk · revert-chunk · undo"]
     CACHE["SHA-256 AST Diff Cache &<br/>25-Entry Undo Journal"]
   end
   subgraph Tools["Local Developer Toolchain"]

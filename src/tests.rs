@@ -963,3 +963,79 @@ fn theme_inheritance_and_tui_custom_palette_work() {
     #[cfg(unix)]
     assert!(spec.argv.iter().any(|a| a.starts_with("OMNIDIFF_CONFIG=")));
 }
+
+fn init_plain_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test User"]);
+    fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "Initial commit"]);
+}
+
+fn scan_names(root: &Path, depth: usize) -> Vec<(String, String, usize)> {
+    crate::scan::scan_folder(root, depth)
+        .into_iter()
+        .map(|e| {
+            assert!(!e.error, "unexpected scan error for {}", e.name);
+            (e.name, e.kind.unwrap().to_string(), e.count.unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn folder_scan_finds_changed_repos_worktrees_and_skips_clean_ones() {
+    let ws = TempDir::new().unwrap();
+    let root = fs::canonicalize(ws.path()).unwrap();
+
+    // Two sibling repos, one nested one level deeper, one clean.
+    init_plain_repo(&root.join("app"));
+    init_plain_repo(&root.join("libs/core"));
+    init_plain_repo(&root.join("clean"));
+    fs::write(root.join("app/new.txt"), "x\n").unwrap();
+    fs::write(root.join("libs/core/README.md"), "changed\n").unwrap();
+
+    // A worktree under a hidden folder of the repo (as `claude --worktree` makes them).
+    fs::write(root.join("app/.git/info/exclude"), ".claude/worktrees/\n").unwrap();
+    let wt = root.join("app/.claude/worktrees/x");
+    git(&root.join("app"), &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()]);
+    fs::write(wt.join("wt.txt"), "y\n").unwrap();
+
+    // Dependency folders are never searched.
+    init_plain_repo(&root.join("node_modules/dep"));
+    fs::write(root.join("node_modules/dep/README.md"), "dirty\n").unwrap();
+
+    let rows = scan_names(&root, 3);
+    assert_eq!(
+        rows,
+        vec![
+            ("app".to_string(), "Repo".to_string(), 1),
+            ("app/.claude/worktrees/x".to_string(), "Worktree".to_string(), 1),
+            ("libs/core".to_string(), "Repo".to_string(), 1),
+        ]
+    );
+
+    let entries = crate::scan::scan_folder(&root, 3);
+    assert_eq!(entries[1].primary.as_deref(), Some("app"));
+    assert_eq!(entries[0].files.as_ref().unwrap(), &vec!["new.txt".to_string()]);
+}
+
+#[test]
+fn folder_scan_respects_depth_and_includes_the_enclosing_repo() {
+    let ws = TempDir::new().unwrap();
+    let root = fs::canonicalize(ws.path()).unwrap();
+    init_plain_repo(&root.join("a/b/c/deep"));
+    fs::write(root.join("a/b/c/deep/README.md"), "changed\n").unwrap();
+
+    assert!(scan_names(&root, 3).is_empty(), "deep repo is past depth 3");
+    assert_eq!(scan_names(&root, 4).len(), 1);
+
+    // From a folder inside a repo, the repo itself is reported (named by its path).
+    let inside = root.join("a/b/c/deep");
+    fs::create_dir_all(inside.join("src")).unwrap();
+    let rows = crate::scan::scan_folder(&inside.join("src"), 3);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cwd.as_deref(), Some(inside.to_str().unwrap()));
+    assert_eq!(rows[0].name, inside.display().to_string());
+}
