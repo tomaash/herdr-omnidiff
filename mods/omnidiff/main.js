@@ -1168,27 +1168,33 @@ export default class OmniDiffMod extends View {
     }
     this.binPath = !BIN.startsWith("@") ? BIN : `${home()}/.local/bin/herdr-omnidiff`;
 
-    if (window()) {
-      try {
-        const panels = shared("workspace.panels");
-        if (Array.isArray(panels) && !panels.includes("changes")) {
-          setShared("workspace.panels", [...panels, "changes"]);
-        }
-      } catch {}
+    // Start once a window exists. After an app restart the panel can be built
+    // before the window is up (window() is null then), so render() retries.
+    this.started = false;
+    this.binPromise = null;
+    if (window()) this.start(cx);
+  }
 
-      this.binPromise = this.resolveBin();
-      this.listenCommands(cx);
-      this.followRoot(cx);
-      cx.timer.every(30000, (cx) => this.scanWorkspace(cx));
-      this.refreshStatus(cx);
-      cx.timer.every(10000, (cx) => {
-        if (!this.busy && this.pendingOps === 0 && !this.loadingStatus) {
-          this.refreshStatus(cx, true, { timerPoll: true });
-        }
-      });
-    } else {
-      this.binPromise = Promise.resolve(null);
-    }
+  start(cx) {
+    if (this.started) return;
+    this.started = true;
+    try {
+      const panels = shared("workspace.panels");
+      if (Array.isArray(panels) && !panels.includes("changes")) {
+        setShared("workspace.panels", [...panels, "changes"]);
+      }
+    } catch {}
+
+    this.binPromise = this.resolveBin();
+    this.listenCommands(cx);
+    this.followRoot(cx);
+    cx.timer.every(30000, (cx) => this.scanWorkspace(cx));
+    this.refreshStatus(cx);
+    cx.timer.every(10000, (cx) => {
+      if (!this.busy && this.pendingOps === 0 && !this.loadingStatus) {
+        this.refreshStatus(cx, true, { timerPoll: true });
+      }
+    });
   }
 
   async resolveBin() {
@@ -1340,7 +1346,9 @@ export default class OmniDiffMod extends View {
   }
 
   async api(sub, args = [], loc = null) {
+    if (!this.binPromise) this.binPromise = this.resolveBin();
     const bin = await this.binPromise;
+    if (!bin) this.binPromise = null; // look again next time
     if (!bin) {
       throw new Error("herdr-omnidiff binary not found (~/.local/bin/herdr-omnidiff)");
     }
@@ -5910,6 +5918,7 @@ export default class OmniDiffMod extends View {
   }
 
   render(cx) {
+    if (window() && !this.started) this.start(cx);
     if (window()) this.followRoot(cx);
     if (window() && JSON.stringify(this.location()) !== this.contextKey && !this.loadingStatus) {
       this.refreshStatus(cx, true);
