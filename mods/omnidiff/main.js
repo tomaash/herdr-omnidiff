@@ -53,6 +53,13 @@ const SUMMARY_LABELS = {
   refactor_moved_only: "Moved only",
 };
 
+// A repo outside the scanned folder (e.g. the main checkout of the worktree the
+// terminal is in) comes back with its absolute path; its folder name is enough.
+function repoLabel(repo) {
+  const name = repo?.name ?? "";
+  return name.startsWith("/") ? name.split("/").filter(Boolean).pop() ?? name : name;
+}
+
 function currentLocation() {
   const space = spaces().find((s) => s.active);
   const f = focused();
@@ -1319,9 +1326,9 @@ export default class OmniDiffMod extends View {
 
   workspaceList(t) {
     const rows = this.changedRepos();
-    const open = !this.workspaceRepo || this.pickerOpen;
     const current = this.workspaceRepo ?? this.ownRepo();
-    const title = current ? current.name : "Choose a changed repository";
+    const open = !current || this.pickerOpen;
+    const title = current ? repoLabel(current) : "Choose a changed repository";
     return v_flex().flex_none().border_b(1).border_color(t.border)
       .child(h_flex().px(10).h(32).items_center().gap(10)
         .child(div().id("choose-repo").flex_1().min_w(0).truncate().text_size(13)
@@ -1341,7 +1348,7 @@ export default class OmniDiffMod extends View {
             .bg(r.cwd === current?.cwd ? t.raised : t.background)
             .cursor_pointer().hover((st) => st.bg(t.raised)).on_click((_e, cx) => this.chooseRepo(r, cx))
             .child(div().w(60).text_size(11).text_color(r.kind === "Worktree" ? t.accent : t.dim).child(r.kind || ""))
-            .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.name + (r.kind === "Worktree" ? "  ·  " + r.primary : "")))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).child(repoLabel(r) + (r.kind === "Worktree" ? "  ·  " + r.primary : "")))
             .child(div().text_size(12).text_color(t.dim).child(String(r.count)))))));
   }
 
