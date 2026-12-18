@@ -975,7 +975,7 @@ fn init_plain_repo(dir: &Path) {
 }
 
 fn scan_names(root: &Path, depth: usize) -> Vec<(String, String, usize)> {
-    crate::scan::scan_folder(root, depth)
+    crate::scan::scan_folder(root, depth, false)
         .into_iter()
         .map(|e| {
             assert!(!e.error, "unexpected scan error for {}", e.name);
@@ -1016,7 +1016,7 @@ fn folder_scan_finds_changed_repos_worktrees_and_skips_clean_ones() {
         ]
     );
 
-    let entries = crate::scan::scan_folder(&root, 3);
+    let entries = crate::scan::scan_folder(&root, 3, false);
     assert_eq!(entries[1].primary.as_deref(), Some("app"));
     assert!(entries[0].branch.is_some(), "main checkout reports its branch");
     assert_eq!(entries[1].branch.as_deref(), Some("x"), "worktree reports its branch");
@@ -1036,7 +1036,7 @@ fn folder_scan_respects_depth_and_includes_the_enclosing_repo() {
     // From a folder inside a repo, the repo itself is reported (named by its path).
     let inside = root.join("a/b/c/deep");
     fs::create_dir_all(inside.join("src")).unwrap();
-    let rows = crate::scan::scan_folder(&inside.join("src"), 3);
+    let rows = crate::scan::scan_folder(&inside.join("src"), 3, false);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].cwd.as_deref(), Some(inside.to_str().unwrap()));
     assert_eq!(rows[0].name, inside.display().to_string());
@@ -1049,4 +1049,34 @@ fn folder_scan_branch_header_is_parsed() {
     assert_eq!(branch_name("feat/x"), "feat/x");
     assert_eq!(branch_name("No commits yet on main"), "main");
     assert_eq!(branch_name("HEAD (no branch)"), "detached HEAD");
+}
+
+#[test]
+fn folder_scan_all_tracks_clean_unborn_and_committed_worktrees() {
+    let ws = TempDir::new().unwrap();
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let app = root.join("app");
+    let wt = root.join("agent");
+    init_plain_repo(&app);
+    git(&root, &["init", "-q", "unborn"]);
+    git(&app, &["worktree", "add", "-q", "-b", "agent", wt.to_str().unwrap()]);
+    fs::write(wt.join("README.md"), "agent edit\n").unwrap();
+    let scan = || crate::scan::scan_folder(&root, 3, true);
+    let rows = scan();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].count, Some(1));
+    assert!(rows[0].latest.is_none());
+    assert_eq!(rows[1].latest.as_ref().unwrap().subject, "Initial commit");
+    assert_eq!(rows[2].count, Some(0));
+    assert!(rows[2].latest.is_none());
+
+    git(&wt, &["commit", "-qam", "Agent finished"]);
+    let rows = scan();
+    assert_eq!(rows[0].kind, Some("Worktree"));
+    assert_eq!(rows[0].count, Some(0));
+    let latest = rows[0].latest.as_ref().unwrap();
+    assert_eq!(latest.subject, "Agent finished");
+    assert!(latest.timestamp > 0);
+    assert_eq!(crate::git::load_commit_files(&wt, &latest.hash).unwrap().files[0].path, "README.md");
+    assert!(scan_names(&root, 3).is_empty());
 }

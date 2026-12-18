@@ -24,7 +24,7 @@ struct Args {
     switches: HashSet<String>,
 }
 
-const SWITCH_FLAGS: &[&str] = &["skip-herdr-cli", "stage-all"];
+const SWITCH_FLAGS: &[&str] = &["skip-herdr-cli", "stage-all", "all"];
 
 impl Args {
     fn parse(raw: Vec<String>) -> Self {
@@ -145,7 +145,7 @@ fn run() -> Result<()> {
         }
         "scan" => {
             let depth = args.usize_or("depth", scan::DEFAULT_DEPTH);
-            let rows = scan::scan_folder(&cwd, depth);
+            let rows = scan::scan_folder(&cwd, depth, args.has("all"));
             println!("{}", serde_json::to_string(&rows)?);
         }
         "commit-files" => {

@@ -1,12 +1,12 @@
 //! Folder mode: find every changed repository and worktree at or below a folder.
 //!
-//! `herdr-omnidiff api scan --cwd <dir> [--depth N]` looks at
+//! `herdr-omnidiff api scan --cwd <dir> [--depth N] [--all]` looks at
 //!   * the repository that contains `<dir>`, if any,
 //!   * every repository below `<dir>` (up to `depth` levels; hidden folders, symlinks
 //!     and dependency/build folders are skipped),
 //!   * every worktree of each of them (`git worktree list`), wherever it lives,
 //!
-//! and reports the ones with uncommitted changes. Indexes are never refreshed.
+//! and reports changes, optionally including clean checkouts and their HEAD. Indexes are never refreshed.
 
 use std::collections::HashSet;
 use std::fs;
@@ -37,12 +37,14 @@ pub struct ScanEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<crate::types::CommitEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
 }
 
-pub fn scan_folder(root: &Path, depth: usize) -> Vec<ScanEntry> {
+pub fn scan_folder(root: &Path, depth: usize, include_clean: bool) -> Vec<ScanEntry> {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
     let mut found = Vec::new();
@@ -69,7 +71,7 @@ pub fn scan_folder(root: &Path, depth: usize) -> Vec<ScanEntry> {
         for _ in 0..WORKERS {
             s.spawn(|| loop {
                 let Some((i, repo)) = queue.lock().unwrap().pop() else { break };
-                if let Some(entry) = status_entry(&root, &repo) {
+                if let Some(entry) = status_entry(&root, &repo, include_clean) {
                     results.lock().unwrap().push((i, entry));
                 }
             });
@@ -124,7 +126,7 @@ fn label(root: &Path, path: &Path) -> String {
     }
 }
 
-fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
+fn status_entry(root: &Path, repo: &Path, include_clean: bool) -> Option<ScanEntry> {
     let name = label(root, repo);
     let failed = || ScanEntry {
         name: name.clone(),
@@ -133,6 +135,7 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
         cwd: None,
         branch: None,
         count: None,
+        latest: None,
         files: None,
         error: true,
     };
@@ -160,7 +163,7 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
             files.push(String::from_utf8_lossy(&row[3..]).into_owned());
         }
     }
-    if files.is_empty() {
+    if files.is_empty() && !include_clean {
         return None;
     }
 
@@ -187,6 +190,11 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
         cwd: Some(repo.display().to_string()),
         branch,
         count: Some(files.len()),
+        latest: if files.is_empty() {
+            crate::git::commit_log(repo, 1).ok().and_then(|mut log| log.pop())
+        } else {
+            None
+        },
         files: Some(files.into_iter().take(MAX_FILES).collect()),
         error: false,
     })

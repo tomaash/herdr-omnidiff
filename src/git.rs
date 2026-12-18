@@ -217,6 +217,14 @@ fn parse_untracked_z(bytes: &[u8]) -> Vec<String> {
 
 const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%ct%x1f%s";
 
+pub fn commit_log(root: &Path, limit: usize) -> Result<Vec<CommitEntry>> {
+    let bytes = git_read(
+        root,
+        &["log", "-z", "-n", &limit.to_string(), "--date=short", LOG_FORMAT],
+    )?;
+    Ok(parse_commits_z(&bytes))
+}
+
 fn parse_commits_z(bytes: &[u8]) -> Vec<CommitEntry> {
     bytes
         .split(|&b| b == 0)
@@ -304,12 +312,7 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
             });
             let t_commits = s.spawn(move || {
                 if head_exists && commit_limit > 0 {
-                    let lim = commit_limit.to_string();
-                    git_read(
-                        root_ref,
-                        &["log", "-z", "-n", &lim, "--date=short", LOG_FORMAT],
-                    )
-                    .ok()
+                    commit_log(root_ref, commit_limit).ok()
                 } else {
                     None
                 }
@@ -475,10 +478,7 @@ pub fn load_status(cwd: &Path, app_home: &Path, commit_limit: usize) -> Result<S
         }
     }
 
-    let commits = commits_res
-        .as_deref()
-        .map(parse_commits_z)
-        .unwrap_or_default();
+    let commits = commits_res.unwrap_or_default();
     let (undo_top, undo_count) = load_undo_summary(app_home, &root_str);
 
     Ok(StatusResponse {

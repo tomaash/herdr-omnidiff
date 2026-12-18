@@ -1242,7 +1242,7 @@ export default class OmniDiffMod extends View {
 
   // ── Folder mode ─────────────────────────────────────────────────────────
   // The terminal's folder may hold several repositories and worktrees. `api scan`
-  // lists the changed ones; the picker switches the panel between them.
+  // lists all checkouts with --all; the picker switches the panel between them.
 
   scanRoot() {
     const { cwd, on } = currentLocation();
@@ -1254,25 +1254,27 @@ export default class OmniDiffMod extends View {
     return `${on ?? ""}:${cwd}`;
   }
 
-  changedRepos() {
+  availableRepos() {
     return this.repos.filter((r) => r.cwd);
   }
 
-  // The repo the terminal itself is in, if it is one of the changed ones.
+  changedRepos() {
+    return this.availableRepos().filter(r => r.count > 0);
+  }
+
+  // The repo the terminal itself is in.
   ownRepo() {
     const { cwd } = this.scanRoot();
     // The closest one: a worktree under .claude/worktrees/ is inside its main repo's folder too.
     return (
-      this.changedRepos()
+      this.availableRepos()
         .filter((r) => cwd === r.cwd || cwd.startsWith(r.cwd + "/"))
         .sort((x, y) => y.cwd.length - x.cwd.length)[0] ?? null
     );
   }
 
-  // Single-repo use stays exactly as before: no picker when the only change is
-  // in the repo the terminal is in.
   showPicker() {
-    const rows = this.changedRepos();
+    const rows = this.availableRepos();
     if (!rows.length) return false;
     return !(rows.length === 1 && this.ownRepo() === rows[0]);
   }
@@ -1290,6 +1292,8 @@ export default class OmniDiffMod extends View {
     const key = this.rootKey();
     if (key === this.watchRootKey) return;
     this.watchRootKey = key;
+    this.showAllRepos = false;
+    this.scope = "all";
     this.workspaceRepo = null;
     this.repos = [];
     this.scannedRootKey = null;
@@ -1310,22 +1314,25 @@ export default class OmniDiffMod extends View {
     this.scanning = true;
     cx.spawn(async (cx) => {
       try {
-        const rows = await this.api("scan", [], root);
+        const rows = await this.api("scan", ["--all"], root);
         if (key !== this.rootKey()) return;
         this.repos = Array.isArray(rows) ? rows : [];
         this.scannedRootKey = key;
         this.scanError = false;
-        const changed = this.changedRepos();
-        if (this.workspaceRepo && !this.showPicker() && !this.busy && !this.pendingOps) {
-          // Nothing left to pick from: fall back to the terminal's own folder.
-          this.workspaceRepo = null;
-          this.repoMenuOpen = false;
-        }
-        if (!this.workspaceRepo && !this.busy && !this.pendingOps) {
-          const pick =
-            changed.find((r) => r.cwd === shared(`omnidiff.lastRepo:${key}`)) ??
-            this.ownRepo() ??
-            (changed.length === 1 ? changed[0] : null);
+        const repos = this.availableRepos();
+        if (this.workspaceRepo) {
+          const selected = repos.find(r => r.cwd === this.workspaceRepo.cwd);
+          if (selected) this.workspaceRepo = selected;
+          else if (!this.busy && !this.pendingOps && !this.repos.some(r => r.error)) {
+            this.workspaceRepo = null;
+            this.scope = "all";
+            this.repoMenuOpen = false;
+            this.refreshStatus(cx);
+          }
+        } else if (!this.busy && !this.pendingOps) {
+          const changed = this.changedRepos();
+          const pick = changed.find(r => r.cwd === shared(`omnidiff.lastRepo:${key}`)) ??
+            this.ownRepo() ?? (changed.length === 1 ? changed[0] : null);
           if (pick && pick !== this.ownRepo()) this.chooseRepo(pick, cx);
         }
       } catch (_) {
@@ -1338,7 +1345,7 @@ export default class OmniDiffMod extends View {
     });
   }
 
-  chooseRepo(repo, cx) {
+  chooseRepo(repo, cx, recent = false) {
     if (!repo.cwd || this.busy || this.pendingOps || this.loadingDiff || this.loadingStatus) return;
     if (this.commitMessage || this.askOpen || this.aiQueue.length) {
       this.banner = "Finish your draft before switching repositories";
@@ -1348,18 +1355,20 @@ export default class OmniDiffMod extends View {
     this.repoMenuOpen = false;
     setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
     this.workspaceRepo = repo;
-    this.scope = "all";
+    this.scope = recent ? "commits" : "all";
+    this.selectedCommit = null;
+    this.reviewCommit = null;
+    this.commitFiles = [];
+    this.diff = null;
+    this.selectedPath = null;
     this.reqSeq++;
     this.refreshStatus(cx);
     cx.notify();
   }
 
-  // The changed repos grouped the way they belong together: each main repo
-  // with its worktrees under it. A worktree whose main checkout has no changes
-  // of its own gets a plain heading for that repo instead.
-  repoMenuEntries() {
+  groupedRepos(repos) {
     const groups = new Map();
-    for (const r of this.changedRepos()) {
+    for (const r of repos) {
       const key = r.primary || repoLabel(r);
       if (!groups.has(key)) groups.set(key, { main: null, worktrees: [] });
       const g = groups.get(key);
@@ -1375,8 +1384,35 @@ export default class OmniDiffMod extends View {
     return out;
   }
 
+  repoMenuEntries(now = Date.now() / 1000) {
+    const all = this.availableRepos();
+    const changed = this.changedRepos();
+    const recent = all.filter(r => r.count === 0 && r.latest &&
+      r.latest.timestamp <= now && now - r.latest.timestamp < 3600)
+      .sort((a, b) => b.latest.timestamp - a.latest.timestamp);
+    const entries = [];
+    if (changed.length) entries.push({ heading: "●  Open changes · " + changed.length, section: "open" },
+      ...this.groupedRepos(changed));
+    if (recent.length) entries.push({ heading: "◷  Recently committed · 1h", section: "recent" },
+      ...recent.map(repo => ({ repo, recent: true })));
+    if (!entries.length) entries.push({ heading: "No open changes or commits in the last hour" });
+    entries.push({ toggle: true, heading: (this.showAllRepos ? "▾" : "▸") + "  All repositories · " + all.length });
+    if (this.showAllRepos) entries.push(...this.groupedRepos(all));
+    return entries;
+  }
+
+  pickRepoEntry(entry, cx) {
+    if (entry.toggle) {
+      this.showAllRepos = !this.showAllRepos;
+      cx.notify();
+      return;
+    }
+    this.setRepoMenu(false, cx);
+    this.chooseRepo(entry.repo, cx, entry.recent);
+  }
+
   repoMenuRows() {
-    return this.repoMenuEntries().filter((e) => e.repo).map((e) => e.repo);
+    return this.repoMenuEntries().filter(e => e.repo || e.toggle);
   }
 
   setRepoMenu(open, cx) {
@@ -1385,7 +1421,7 @@ export default class OmniDiffMod extends View {
     if (open) {
       const rows = this.repoMenuRows();
       const current = this.workspaceRepo ?? this.ownRepo();
-      this.repoMenuIdx = Math.max(0, rows.findIndex((r) => r.cwd === current?.cwd));
+      this.repoMenuIdx = Math.max(0, rows.findIndex(e => e.repo?.cwd === current?.cwd));
       this.scanWorkspace(cx);
       this.repoMenuFocus.focus();
     } else {
@@ -1402,8 +1438,7 @@ export default class OmniDiffMod extends View {
     else if (e.key === "up" || e.key === "k") this.repoMenuIdx = (this.repoMenuIdx - 1 + rows.length) % rows.length;
     else if (e.key === "enter") {
       const pick = rows[this.repoMenuIdx];
-      this.setRepoMenu(false, cx);
-      if (pick) this.chooseRepo(pick, cx);
+      if (pick) this.pickRepoEntry(pick, cx);
       return;
     } else if (e.key === "escape") {
       this.setRepoMenu(false, cx);
@@ -1416,34 +1451,41 @@ export default class OmniDiffMod extends View {
   // the terminal's folder is not a repository itself.
   repoMenuList(t, { inPopover }) {
     const entries = this.repoMenuEntries();
-    const rows = this.repoMenuRows();
+    const rows = entries.filter(e => e.repo || e.toggle);
     const current = this.workspaceRepo ?? this.ownRepo();
     const highlighted = inPopover ? rows[this.repoMenuIdx] : null;
     const rowH = 28;
     const list = entries.map((e, i) => {
       if (e.heading) {
+        const color = e.section === "open" ? t.ansi3 : e.section === "recent" ? t.ansi4 : t.muted;
         return h_flex().id("repo-h-" + i).h(rowH).flex_none().px(10).items_center()
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim).child(e.heading));
+          .when(e.toggle, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+            .when(e === highlighted, x => x.bg(t.hover))
+            .on_click((_e, cx) => this.pickRepoEntry(e, cx)))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(color).child(e.heading));
       }
       const r = e.repo;
       const isCurrent = r.cwd === current?.cwd;
       const name = e.depth ? repoLabel(r).split("/").pop() : repoLabel(r);
-      return h_flex().id("repo-" + r.cwd).h(rowH).flex_none().pl(e.depth ? 26 : 10).pr(10).gap(8).items_center()
-        .rounded(5)
-        .bg(r === highlighted ? t.hover : isCurrent ? t.selected : "#00000000")
-        .cursor_pointer().hover((st) => st.bg(t.hover))
-        .tooltip(r.cwd)
-        .on_click((_e, cx) => { this.setRepoMenu(false, cx); this.chooseRepo(r, cx); })
-        .when(e.depth > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("└")))
-        .child(div().flex_shrink_0().max_w(180).truncate().text_size(13).text_color(t.foreground).child(name))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(r.branch || ""))
-        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(r.count)))
-        .child(div().flex_none().w(12).text_size(11.5).text_color(t.accent).child(isCurrent ? "✓" : ""));
+      const label = e.recent ? commitAge(r.latest) : r.count ? r.count + (r.count === 1 ? " file" : " files") : "Clean";
+      return v_flex().id("repo-" + i + "-" + r.cwd).flex_none().pl(e.depth ? 26 : 10).pr(10)
+        .rounded(5).bg(e === highlighted ? t.hover : isCurrent ? t.selected : "#00000000")
+        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(r.cwd)
+        .on_click((_e, cx) => this.pickRepoEntry(e, cx))
+        .child(h_flex().h(rowH).gap(8).items_center()
+          .when(e.depth > 0, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child("└")))
+          .child(div().flex_shrink_0().max_w(160).truncate().text_size(13).text_color(t.foreground).child(name))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(r.branch || ""))
+          .child(div().flex_none().text_size(11).text_color(e.recent ? t.ansi4 : r.count ? t.ansi3 : t.dim).child(label))
+          .child(div().flex_none().w(12).text_size(11.5).text_color(t.accent).child(isCurrent ? "✓" : "")))
+        .when(e.recent, el => el.child(div().pb(6).truncate().text_size(11.5).text_color(t.muted)
+          .child(r.latest.subject || r.latest.short)));
     });
+    const unavailable = this.repos.filter(r => r.error).length;
     const footer = h_flex().h(26).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(
         this.scanError ? "Scan failed" :
-          `${rows.length} with changes` + (this.repos.length > rows.length ? ` · ${this.repos.length - rows.length} unavailable` : "")))
+          `${this.changedRepos().length} with changes` + (unavailable ? ` · ${unavailable} unavailable` : "")))
       .child(div().id("rescan").flex_none().text_size(11).text_color(t.accent).cursor_pointer()
         .on_click((_e, cx) => this.scanWorkspace(cx)).child(this.scanning ? "Scanning…" : "Refresh"));
     return v_flex().id(inPopover ? "repo-menu" : "workspace-repos").p(4).gap(1)
@@ -1494,7 +1536,7 @@ export default class OmniDiffMod extends View {
   // The terminal's folder is not a repository: the panel is the repo list.
   workspaceList(t) {
     return v_flex().flex_none()
-      .child(div().px(12).pt(10).pb(4).text_size(12).text_color(t.dim).child("Choose a changed repository"))
+      .child(div().px(12).pt(10).pb(4).text_size(12).text_color(t.dim).child("Choose a repository"))
       .child(this.repoMenuList(t, { inPopover: false }));
   }
 
@@ -6156,7 +6198,7 @@ export default class OmniDiffMod extends View {
         .bg(t.background)
         .text_color(t.foreground)
         .child(
-          this.changedRepos().length
+          this.availableRepos().length
             ? this.workspaceList(t)
             : div()
                 .px(12)
@@ -6167,7 +6209,7 @@ export default class OmniDiffMod extends View {
                   this.scanError
                     ? "Scan failed"
                     : scanned
-                      ? "No changes in any repository or worktree here"
+                      ? "No repositories found here"
                       : "Scanning…"
                 )
         );

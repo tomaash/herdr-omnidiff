@@ -115,7 +115,7 @@ pub struct FileEntry {
     pub reviewed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitEntry {
     pub hash: String,
     pub short: String,
