@@ -215,7 +215,7 @@ fn parse_untracked_z(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%s";
+const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%ct%x1f%s";
 
 fn parse_commits_z(bytes: &[u8]) -> Vec<CommitEntry> {
     bytes
@@ -223,12 +223,13 @@ fn parse_commits_z(bytes: &[u8]) -> Vec<CommitEntry> {
         .filter(|r| !r.is_empty())
         .filter_map(|rec| {
             let text = String::from_utf8_lossy(rec);
-            let mut f = text.trim_end_matches('\n').split('\x1f');
+            let mut f = text.trim_end_matches('\n').splitn(6, '\x1f');
             Some(CommitEntry {
                 hash: f.next()?.to_string(),
                 short: f.next()?.to_string(),
                 author: f.next()?.to_string(),
                 date: f.next()?.to_string(),
+                timestamp: f.next()?.parse().ok()?,
                 subject: f.next().unwrap_or("").to_string(),
             })
         })

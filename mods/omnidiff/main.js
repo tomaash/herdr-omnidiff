@@ -54,6 +54,15 @@ const SUMMARY_LABELS = {
   refactor_moved_only: "Moved only",
 };
 
+function commitAge(commit) {
+  if (!commit?.timestamp) return commit?.date || "";
+  const mins = Math.floor((Date.now() / 1000 - commit.timestamp) / 60);
+  if (mins < 1) return "now";
+  if (mins < 60) return mins + "m ago";
+  if (mins < 1440) return Math.floor(mins / 60) + "h ago";
+  return Math.floor(mins / 1440) + "d ago";
+}
+
 // A repo outside the scanned folder (e.g. the main checkout of the worktree the
 // terminal is in) comes back with its absolute path; its folder name is enough.
 function repoLabel(repo) {
@@ -1062,6 +1071,10 @@ export default class OmniDiffMod extends View {
     this.handle = cx.focus_handle();
     this.repoMenuFocus = cx.focus_handle();
     this.repoMenuIdx = 0;
+    this.historyFocus = cx.focus_handle();
+    this.historyRequest = 0;
+    this.historyOpen = false;
+    this.history = [];
     this.diffScroll = VirtualListScrollHandle.new();
 
     this.size = { width: props()?.overlay ? 1800 : 460, height: 860 };
@@ -1797,18 +1810,10 @@ export default class OmniDiffMod extends View {
   }
 
   commitsArg() {
-    return this.scope === "commits" ? "30" : "0";
+    return "1";
   }
 
   mergeStatus(st) {
-    if (
-      st &&
-      (!st.commits || st.commits.length === 0) &&
-      this.status?.root === st.root &&
-      this.status?.commits?.length
-    ) {
-      st.commits = this.status.commits;
-    }
     this.status = st;
   }
 
@@ -1875,6 +1880,11 @@ export default class OmniDiffMod extends View {
     const switchedContext = locKey !== this.contextKey;
     if (switchedContext) {
       this.contextKey = locKey;
+      this.reqSeq++;
+      this.loadingDiff = false;
+      this.historyOpen = false;
+      this.history = [];
+      this.reviewCommit = null;
       this.status = null;
       this.diff = null;
       this.selectedPath = null;
@@ -1980,6 +1990,13 @@ export default class OmniDiffMod extends View {
   }
 
   async selectCommit(hash, cx, silent = false) {
+    const seq = ++this.reqSeq;
+    this.loadingDiff = false;
+    this.commitFiles = [];
+    this.expandedFolds.clear();
+    this.banner = null;
+    this.reviewCommit = this.history.find(c => c.hash === hash) ??
+      this.status?.commits?.find(c => c.hash === hash);
     this.selectedCommit = hash;
     this.selectedPath = null;
     this.diff = null;
@@ -1987,13 +2004,14 @@ export default class OmniDiffMod extends View {
     if (!silent) cx.notify();
     try {
       const res = await this.api("commit-files", ["--hash", hash]);
-      if (this.selectedCommit !== hash) return;
+      if (seq !== this.reqSeq || this.scope !== "commits") return;
       this.commitFiles = res.files ?? [];
       if (this.commitFiles.length > 0) {
         this.selectedPath = this.commitFiles[0].path;
         await this.loadDiff(this.selectedPath, cx, true);
       }
     } catch (e) {
+      if (seq !== this.reqSeq) return;
       this.banner = `Commit load error: ${e?.message ?? e}`;
     }
     cx.notify();
@@ -2090,6 +2108,11 @@ export default class OmniDiffMod extends View {
   switchScope(nextScope, cx) {
     if (this.scope === nextScope) return;
     this.scope = nextScope;
+    this.reqSeq++;
+    this.loadingDiff = false;
+    this.selectedCommit = null;
+    this.reviewCommit = null;
+    this.commitFiles = [];
     this.selectedPath = null;
     this.diff = null;
     this.lineSelection = null;
@@ -2097,12 +2120,6 @@ export default class OmniDiffMod extends View {
     this.banner = null;
     cx.spawn(async (cx) => {
       if (nextScope === "commits") {
-        if (!this.status?.commits?.length) {
-          try {
-            const st = await this.api("status", ["--commits", "30"]);
-            this.mergeStatus(st);
-          } catch {}
-        }
         const first = this.status?.commits?.[0]?.hash;
         if (first) await this.selectCommit(first, cx, true);
       } else {
@@ -2689,6 +2706,7 @@ export default class OmniDiffMod extends View {
   }
 
   runMutation(label, sub, args, cx, opts = {}) {
+    if (this.scope === "commits") return;
     if (opts.guardBusy && this.busy) return;
     this.busy = true;
     this.mutationSeq++;
@@ -3102,6 +3120,7 @@ export default class OmniDiffMod extends View {
   }
 
   commit(cx) {
+    if (this.scope === "commits") return;
     const msg = this.commitMessage.trim();
     if (!msg || this.busy || !this.status) return;
     const hasStaged = (this.status.staged?.length ?? 0) > 0;
@@ -4689,9 +4708,70 @@ export default class OmniDiffMod extends View {
       );
   }
 
+  setHistory(open, cx) {
+    if (this.historyOpen === open) return;
+    this.historyOpen = open;
+    if (open) {
+      this.historyFocus.focus();
+      const request = ++this.historyRequest;
+      this.history = [];
+      this.historyMessage = "Loading commits…";
+      cx.spawn(async (cx) => {
+        try {
+          const st = await this.api("status", ["--commits", "30"]);
+          if (!this.historyOpen || request !== this.historyRequest) return;
+          this.history = st.commits ?? [];
+          this.historyMessage = "No commits yet";
+        } catch (e) {
+          if (request === this.historyRequest) this.historyMessage = String(e.message ?? e);
+        }
+        cx.notify();
+      });
+    } else {
+      this.handle.focus();
+    }
+    cx.notify();
+  }
+
+  review(hash, cx) {
+    this.setHistory(false, cx);
+    this.scope = "commits";
+    cx.spawn(async (cx) => { await this.selectCommit(hash, cx); });
+  }
+
+  historyMenu(t) {
+    const active = this.scope === "commits";
+    const trigger = div().id("scope-commits").flex_none().px(5).py(4).rounded(5)
+      .cursor_pointer().hover(s => s.bg(t.hover)).text_size(10.5).whitespace_nowrap()
+      .bg(active ? t.selected : "#00000000").text_color(active ? t.ansi4 : t.muted)
+      .child((active && this.selectedCommit ? this.selectedCommit.slice(0, 7) : "Commits") + " ▾");
+    const menu = v_flex().id("history-list").p(5).gap(1)
+      .w(Math.max(250, Math.min(430, this.size.width - 24)))
+      .max_h(Math.min(310, Math.max(100, this.size.height - 140))).overflow_y_scrollbar()
+      .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
+      .track_focus(this.historyFocus)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") this.setHistory(false, cx);
+        cx.stop_propagation();
+      })
+      .when(!this.history.length, el => el.child(div().p(8).text_size(12).child(this.historyMessage || "")))
+      .children(this.history.map(c =>
+        h_flex().id("cm-" + c.hash).h(27).flex_none().px(7).gap(6).items_center()
+          .rounded(5).cursor_pointer().tooltip(c.author + " · " + c.subject)
+          .when(this.selectedCommit === c.hash, x => x.bg(t.selected))
+          .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.review(c.hash, cx))
+          .child(div().flex_none().text_size(11).text_color(t.ansi4).child(c.short))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(c.subject))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(commitAge(c)))
+      ));
+    return Popover.new("commit-popover").anchor("top_left").open(this.historyOpen)
+      .on_open_change((open, cx) => this.setHistory(open, cx))
+      .track_focus(this.historyFocus).trigger(trigger).content(menu);
+  }
+
   renderSidebarOrList(t, pal, fullHeight) {
     const files = this.activeFiles();
-    const commits = this.status?.commits ?? [];
+    const commit = this.reviewCommit;
     const st = this.status;
 
     const scopeTab = (id, label, count) => {
@@ -4857,41 +4937,15 @@ export default class OmniDiffMod extends View {
           .child(scopeTab("all", "All", st?.all?.length ?? 0))
           .child(scopeTab("unstaged", "Unstaged", st?.unstaged?.length ?? 0))
           .child(scopeTab("staged", "Staged", st?.staged?.length ?? 0))
-          .child(scopeTab("commits", "Commits", null))
+          .child(this.historyMenu(t))
       )
       .when(Boolean(batchRow), (el) => el.child(batchRow))
-      .when(this.scope === "commits", (el) =>
-        el.child(
-          v_flex()
-            .id("omnidiff-commits")
-            .flex_none()
-            .h(fullHeight ? 170 : 84)
-            .overflow_y_scrollbar()
-            .p(5)
-            .border_b(1)
-            .border_color(t.border)
-            .children(
-              commits.map((c) =>
-                h_flex()
-                  .id(`cm-${c.hash}`)
-                  .h(24)
-                  .flex_none()
-                  .px(7)
-                  .gap(6)
-                  .items_center()
-                  .rounded(5)
-                  .cursor_pointer()
-                  .when(this.selectedCommit === c.hash, (x) => x.bg(t.selected))
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => this.selectCommit(c.hash, cx))
-                  .child(
-                    div().flex_none().text_size(10.5).text_color(t.ansi4).child(c.short)
-                  )
-                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(c.subject))
-              )
-            )
-        )
-      )
+      .when(this.scope === "commits" && Boolean(commit), el => el.child(
+        v_flex().flex_none().px(9).py(5).gap(2).border_b(1).border_color(t.border)
+          .child(div().truncate().text_size(12).tooltip(commit.subject).child(commit.subject))
+          .child(div().truncate().text_size(11).text_color(t.ansi4)
+            .child(`Read only · ${commit.author} · ${commitAge(commit)}`))
+      ))
       .child(
         v_flex()
           .id("omnidiff-files")
@@ -4912,7 +4966,8 @@ export default class OmniDiffMod extends View {
                       ? "Scanning repository…"
                       : this.scope === "staged"
                         ? "Nothing staged in index"
-                        : "Working tree clean")
+                        : this.scope === "commits" ? "No files in this commit"
+                        : this.scope === "unstaged" ? "Nothing unstaged" : "Working tree clean")
                 )
             )
           )
@@ -5201,6 +5256,9 @@ export default class OmniDiffMod extends View {
     const font = this.codeFont();
 
     if (!d) {
+      const latest = this.status?.commits?.[0];
+      const clean = this.status && !this.status.all?.length &&
+        !this.status.staged?.length && !this.status.unstaged?.length;
       return v_flex()
         .flex_1()
         .h_full()
@@ -5226,30 +5284,20 @@ export default class OmniDiffMod extends View {
                       ? "Computing AST diff…"
                       : this.activeFiles().length
                         ? "Select a file to inspect"
-                        : "No uncommitted changes")
+                        : this.scope === "commits" ? "No files in this commit"
+                        : clean ? "Working tree clean" : "No changes in this scope")
                 )
             )
-            .when(Boolean(this.status?.root), (el) =>
-              el.child(
-                h_flex()
-                  .id("btn-empty-tui-review")
-                  .h(28)
-                  .px(10)
-                  .gap(6)
-                  .items_center()
-                  .rounded(7)
-                  .cursor_pointer()
-                  .border_1()
-                  .border_color(t.border)
-                  .bg(t.surface)
-                  .text_size(11.5)
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.openInTui(true, cx))
-                  .child(svg(`${ICONS}/terminal.svg`).size(13).text_color(t.muted))
-                  .child("Open OmniDiff Git Review TUI")
-              )
-            )
+            .when(Boolean(clean && latest && this.scope !== "commits"), el => el.child(
+              v_flex().w_full().max_w(340).p(12).gap(6).rounded(8)
+                .border_1().border_color(t.border).bg(t.surface)
+                .child(div().text_size(11).text_color(t.ansi4).child("Latest commit · " + commitAge(latest)))
+                .child(div().truncate().tooltip(latest.subject).text_size(13).child(latest.subject))
+                .child(div().truncate().text_size(11).text_color(t.muted).child(latest.short + " · " + latest.author))
+                .child(div().id("review-latest").rounded(5).px(9).py(5).bg(t.selected)
+                  .text_color(t.accent).text_size(12).cursor_pointer().hover(s => s.bg(t.hover))
+                  .on_click((_e, cx) => this.review(latest.hash, cx)).child("Review commit"))
+            ))
         );
     }
 
@@ -5345,7 +5393,7 @@ export default class OmniDiffMod extends View {
     const mode = this.effectiveViewMode();
     const narrowHeader = this.size.width < 440;
     const ultraNarrow = this.size.width < 360;
-    const undoCount = this.status?.undo_count ?? 0;
+    const undoCount = this.scope === "commits" ? 0 : this.status?.undo_count ?? 0;
     const stop = (_e, cx) => cx.stop_propagation();
 
     const iconBtn = (id, icon, tip, onClick, active = false) =>

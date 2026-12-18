@@ -121,6 +121,7 @@ pub struct CommitEntry {
     pub short: String,
     pub author: String,
     pub date: String,
+    pub timestamp: i64,
     pub subject: String,
 }
 
