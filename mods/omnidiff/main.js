@@ -6,6 +6,7 @@ import {
   InputState,
   Input,
   Scrollbar,
+  ScrollHandle,
   SliderState,
   Slider,
   SliderTrack,
@@ -1071,6 +1072,7 @@ export default class OmniDiffMod extends View {
     this.handle = cx.focus_handle();
     this.repoMenuFocus = cx.focus_handle();
     this.repoMenuIdx = 0;
+    this.repoMenuScroll = ScrollHandle.new();
     this.historyFocus = cx.focus_handle();
     this.historyRequest = 0;
     this.historyOpen = false;
@@ -1421,6 +1423,7 @@ export default class OmniDiffMod extends View {
 
   pickRepoEntry(entry, cx) {
     if (entry.toggle) {
+      this.repoMenuIdx = this.repoMenuRows().findIndex(row => row.toggle);
       this.showAllRepos = !this.showAllRepos;
       cx.notify();
       return;
@@ -1429,17 +1432,19 @@ export default class OmniDiffMod extends View {
     this.chooseRepo(entry.repo, cx, entry.recent);
   }
 
-  repoMenuRows() {
-    return this.repoMenuEntries().filter(e => e.repo || e.toggle);
+  repoMenuRows(entries = this.repoMenuEntries()) {
+    return entries.filter(e => e.repo || e.toggle);
   }
 
   setRepoMenu(open, cx) {
     if (open === this.repoMenuOpen) return;
     this.repoMenuOpen = open;
     if (open) {
-      const rows = this.repoMenuRows();
+      const entries = this.repoMenuEntries();
+      const rows = this.repoMenuRows(entries);
       const current = this.workspaceRepo ?? this.ownRepo();
       this.repoMenuIdx = Math.max(0, rows.findIndex(e => e.repo?.cwd === current?.cwd));
+      this.repoMenuScroll.scroll_to_item(Math.max(0, entries.indexOf(rows[this.repoMenuIdx])));
       this.scanWorkspace(cx);
       this.repoMenuFocus.focus();
     } else {
@@ -1449,7 +1454,8 @@ export default class OmniDiffMod extends View {
   }
 
   repoMenuKey(e, cx) {
-    const rows = this.repoMenuRows();
+    const entries = this.repoMenuEntries();
+    const rows = this.repoMenuRows(entries);
     cx.stop_propagation();
     if (!rows.length) return;
     if (e.key === "down" || e.key === "j") this.repoMenuIdx = (this.repoMenuIdx + 1) % rows.length;
@@ -1462,15 +1468,18 @@ export default class OmniDiffMod extends View {
       this.setRepoMenu(false, cx);
       return;
     } else if (e.key === "r") this.scanWorkspace(cx);
+    else return;
+    if (e.key !== "r") this.repoMenuScroll.scroll_to_item(entries.indexOf(rows[this.repoMenuIdx]));
     cx.notify();
   }
 
   repoMenuList(t) {
     const entries = this.repoMenuEntries();
-    const rows = entries.filter(e => e.repo || e.toggle);
+    const rows = this.repoMenuRows(entries);
     const current = this.workspaceRepo ?? this.ownRepo();
     const highlighted = rows[this.repoMenuIdx];
     const rowH = 28;
+    const maxHeight = Math.min(rowH * 12, Math.max(rowH * 3, this.size.height - 110));
     const list = entries.map((e, i) => {
       if (e.heading) {
         const color = e.section === "open" ? t.ansi3 : e.section === "recent" ? t.ansi4 : t.muted;
@@ -1509,7 +1518,10 @@ export default class OmniDiffMod extends View {
       .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
       .track_focus(this.repoMenuFocus)
       .on_key_down((e, cx) => this.repoMenuKey(e, cx))
-      .child(v_flex().id("repo-menu-rows").gap(1).max_h(rowH * 12).overflow_y_scrollbar().children(list))
+      .child(v_flex().relative().flex_none()
+        .child(v_flex().id("repo-menu-rows").gap(1).min_h(0).max_h(maxHeight)
+          .overflow_y_scroll().track_scroll(this.repoMenuScroll).children(list))
+        .child(Scrollbar.vertical("repo-menu-rows").absolute().inset_0()))
       .child(footer);
   }
 
