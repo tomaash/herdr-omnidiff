@@ -6,6 +6,7 @@ import {
   InputState,
   Input,
   Scrollbar,
+  ScrollHandle,
   SliderState,
   Slider,
   SliderTrack,
@@ -1062,6 +1063,7 @@ export default class OmniDiffMod extends View {
     this.handle = cx.focus_handle();
     this.repoMenuFocus = cx.focus_handle();
     this.repoMenuIdx = 0;
+    this.repoMenuScroll = ScrollHandle.new();
     this.diffScroll = VirtualListScrollHandle.new();
 
     this.size = { width: props()?.overlay ? 1800 : 460, height: 860 };
@@ -1366,6 +1368,11 @@ export default class OmniDiffMod extends View {
     return this.repoMenuEntries().filter((e) => e.repo).map((e) => e.repo);
   }
 
+  revealRepo(row) {
+    const index = this.repoMenuEntries().findIndex(e => e.repo && e.repo.cwd === row?.cwd);
+    if (index >= 0) this.repoMenuScroll.scroll_to_item(index);
+  }
+
   setRepoMenu(open, cx) {
     if (open === this.repoMenuOpen) return;
     this.repoMenuOpen = open;
@@ -1374,6 +1381,7 @@ export default class OmniDiffMod extends View {
       const current = this.workspaceRepo ?? this.ownRepo();
       this.repoMenuIdx = Math.max(0, rows.findIndex((r) => r.cwd === current?.cwd));
       this.scanWorkspace(cx);
+      this.revealRepo(rows[this.repoMenuIdx]);
       this.repoMenuFocus.focus();
     } else {
       this.handle.focus();
@@ -1396,6 +1404,8 @@ export default class OmniDiffMod extends View {
       this.setRepoMenu(false, cx);
       return;
     } else if (e.key === "r") this.scanWorkspace(cx);
+    else return;
+    if (e.key !== "r") this.revealRepo(rows[this.repoMenuIdx]);
     cx.notify();
   }
 
@@ -1407,6 +1417,7 @@ export default class OmniDiffMod extends View {
     const current = this.workspaceRepo ?? this.ownRepo();
     const highlighted = inPopover ? rows[this.repoMenuIdx] : null;
     const rowH = 28;
+    const maxHeight = Math.min(rowH * 12, Math.max(rowH * 3, this.size.height - 110));
     const list = entries.map((e, i) => {
       if (e.heading) {
         return h_flex().id("repo-h-" + i).h(rowH).flex_none().px(10).items_center()
@@ -1439,7 +1450,10 @@ export default class OmniDiffMod extends View {
         .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
         .track_focus(this.repoMenuFocus)
         .on_key_down((e, cx) => this.repoMenuKey(e, cx)))
-      .child(v_flex().id("repo-menu-rows").gap(1).max_h(rowH * 12).overflow_y_scrollbar().children(list))
+      .child(v_flex().relative().flex_none()
+        .child(v_flex().id("repo-menu-rows").gap(1).min_h(0).max_h(maxHeight)
+          .overflow_y_scroll().track_scroll(this.repoMenuScroll).children(list))
+        .child(Scrollbar.vertical("repo-menu-rows").absolute().inset_0()))
       .child(footer);
   }
 
