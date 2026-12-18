@@ -91,7 +91,11 @@ All heavy lifting—Git plumbing, blob materialization, `omnidiff --mode json` e
 - **[`omnidiff`](https://github.com/ivankovic/omnidiff)** (`0.3.0+`, optional but strongly recommended for AST, picture, and archive diffs):
   ```bash
   # macOS / Linux via Homebrew
-  brew install ivankovic/tap/omnidiff
+  brew install ivankovic/omnidiff/omnidiff
+
+  # Or the official installer (falls back to a prebuilt binary in ~/.local/bin
+  # when Homebrew can't build it, e.g. with an older Xcode)
+  curl -fsSL https://ivankovic.github.io/omnidiff/install.sh | sh
 
   # Or from source via Cargo
   cargo install --locked omnidiff
