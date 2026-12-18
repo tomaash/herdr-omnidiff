@@ -13,6 +13,7 @@ import {
   SliderThumb,
   v_virtual_list,
   VirtualListScrollHandle,
+  Popover,
 } from "gpui-base";
 import {
   spaces,
@@ -1059,13 +1060,17 @@ export function formatAiReviewPrompt(items, meta = {}) {
 export default class OmniDiffMod extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.repoMenuFocus = cx.focus_handle();
+    this.repoMenuIdx = 0;
     this.diffScroll = VirtualListScrollHandle.new();
 
     this.size = { width: props()?.overlay ? 1800 : 460, height: 860 };
     this.sidebarCollapsed = false;
     this.scope = "all"; // "all" | "unstaged" | "staged" | "commits"
     this.viewPref = "auto"; // "auto" | "unified" | "split"
-    this.preset = "minimal"; // "minimal" | "full" | "default"
+    // How much omnidiff paints inside a changed line, from the layout block's
+    // props: { "preset": "minimal" | "full" | "auto" }. Minimal by default.
+    this.preset = { full: "full", auto: "default" }[props()?.preset] ?? "minimal";
     this.wrapLines = false;
     try {
       this.wrapLines = localStorage.getItem(WRAP_STORAGE_KEY) === "1";
@@ -1275,13 +1280,19 @@ export default class OmniDiffMod extends View {
     this.workspaceRepo = null;
     this.repos = [];
     this.scannedRootKey = null;
-    this.pickerOpen = false;
+    this.repoMenuOpen = false;
     this.scanWorkspace(cx);
   }
 
   scanWorkspace(cx) {
     const root = this.scanRoot();
-    if (this.scanning || !root.cwd) return;
+    if (!root.cwd) return;
+    if (this.scanning) {
+      // The folder may have changed under a running scan: go again after it.
+      this.rescanWanted = true;
+      return;
+    }
+    this.rescanWanted = false;
     const key = this.rootKey();
     this.scanning = true;
     cx.spawn(async (cx) => {
@@ -1295,7 +1306,7 @@ export default class OmniDiffMod extends View {
         if (this.workspaceRepo && !this.showPicker() && !this.busy && !this.pendingOps) {
           // Nothing left to pick from: fall back to the terminal's own folder.
           this.workspaceRepo = null;
-          this.pickerOpen = false;
+          this.repoMenuOpen = false;
         }
         if (!this.workspaceRepo && !this.busy && !this.pendingOps) {
           const pick =
@@ -1308,6 +1319,7 @@ export default class OmniDiffMod extends View {
         this.scanError = true;
       } finally {
         this.scanning = false;
+        if (this.rescanWanted) this.scanWorkspace(cx);
         cx.notify();
       }
     });
@@ -1320,7 +1332,7 @@ export default class OmniDiffMod extends View {
       cx.notify();
       return;
     }
-    this.pickerOpen = false;
+    this.repoMenuOpen = false;
     setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
     this.workspaceRepo = repo;
     this.scope = "all";
@@ -1329,32 +1341,148 @@ export default class OmniDiffMod extends View {
     cx.notify();
   }
 
-  workspaceList(t) {
-    const rows = this.changedRepos();
+  // The changed repos grouped the way they belong together: each main repo
+  // with its worktrees under it. A worktree whose main checkout has no changes
+  // of its own gets a plain heading for that repo instead.
+  repoMenuEntries() {
+    const groups = new Map();
+    for (const r of this.changedRepos()) {
+      const key = r.primary || repoLabel(r);
+      if (!groups.has(key)) groups.set(key, { main: null, worktrees: [] });
+      const g = groups.get(key);
+      if (r.kind === "Worktree") g.worktrees.push(r);
+      else if (!g.main) g.main = r;
+      else g.worktrees.push(r);
+    }
+    const out = [];
+    for (const [key, g] of groups) {
+      out.push(g.main ? { repo: g.main, depth: 0 } : { heading: key });
+      for (const w of g.worktrees) out.push({ repo: w, depth: 1 });
+    }
+    return out;
+  }
+
+  repoMenuRows() {
+    return this.repoMenuEntries().filter((e) => e.repo).map((e) => e.repo);
+  }
+
+  setRepoMenu(open, cx) {
+    if (open === this.repoMenuOpen) return;
+    this.repoMenuOpen = open;
+    if (open) {
+      const rows = this.repoMenuRows();
+      const current = this.workspaceRepo ?? this.ownRepo();
+      this.repoMenuIdx = Math.max(0, rows.findIndex((r) => r.cwd === current?.cwd));
+      this.scanWorkspace(cx);
+      this.repoMenuFocus.focus();
+    } else {
+      this.handle.focus();
+    }
+    cx.notify();
+  }
+
+  repoMenuKey(e, cx) {
+    const rows = this.repoMenuRows();
+    cx.stop_propagation();
+    if (!rows.length) return;
+    if (e.key === "down" || e.key === "j") this.repoMenuIdx = (this.repoMenuIdx + 1) % rows.length;
+    else if (e.key === "up" || e.key === "k") this.repoMenuIdx = (this.repoMenuIdx - 1 + rows.length) % rows.length;
+    else if (e.key === "enter") {
+      const pick = rows[this.repoMenuIdx];
+      this.setRepoMenu(false, cx);
+      if (pick) this.chooseRepo(pick, cx);
+      return;
+    } else if (e.key === "escape") {
+      this.setRepoMenu(false, cx);
+      return;
+    } else if (e.key === "r") this.scanWorkspace(cx);
+    cx.notify();
+  }
+
+  // The rows of the repo menu: the popover's content, or the whole panel when
+  // the terminal's folder is not a repository itself.
+  repoMenuList(t, { inPopover }) {
+    const entries = this.repoMenuEntries();
+    const rows = this.repoMenuRows();
     const current = this.workspaceRepo ?? this.ownRepo();
-    const open = !current || this.pickerOpen;
-    const title = current ? repoLabel(current) : "Choose a changed repository";
-    return v_flex().flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().px(10).h(32).items_center().gap(10)
-        .child(div().id("choose-repo").flex_1().min_w(0).truncate().text_size(13)
-          .text_color(t.accent).cursor_pointer().on_click((_e, cx) => {
-            this.pickerOpen = !open;
-            if (!open) this.scanWorkspace(cx);
-            cx.notify();
-          }).child((open ? "▾  " : "▸  ") + title))
-        .when(open, (el) => el.child(div().id("rescan").text_size(12).text_color(t.accent).cursor_pointer()
-          .on_click((_e, cx) => this.scanWorkspace(cx)).child(this.scanning ? "Scanning…" : "Refresh"))))
-      .when(open, (el) => el
-        .child(div().px(10).py(4).text_size(11).text_color(t.dim)
-          .child(this.scanError ? "Scan failed · retry with Refresh" : `${rows.length} changed repos · files per repo` +
-            (this.repos.length > rows.length ? ` · ${this.repos.length - rows.length} unavailable` : "")))
-        .child(v_flex().id("workspace-repos").h(Math.min(288, rows.length * 26)).overflow_y_scrollbar()
-          .children(rows.map((r) => h_flex().id("repo-" + r.cwd).h(26).flex_none().px(12).gap(8).items_center()
-            .bg(r.cwd === current?.cwd ? t.raised : t.background)
-            .cursor_pointer().hover((st) => st.bg(t.raised)).on_click((_e, cx) => this.chooseRepo(r, cx))
-            .child(div().w(60).text_size(11).text_color(r.kind === "Worktree" ? t.accent : t.dim).child(r.kind || ""))
-            .child(div().flex_1().min_w(0).truncate().text_size(13).child(repoLabel(r) + (r.kind === "Worktree" ? "  ·  " + r.primary : "")))
-            .child(div().text_size(12).text_color(t.dim).child(String(r.count)))))));
+    const highlighted = inPopover ? rows[this.repoMenuIdx] : null;
+    const rowH = 28;
+    const list = entries.map((e, i) => {
+      if (e.heading) {
+        return h_flex().id("repo-h-" + i).h(rowH).flex_none().px(10).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim).child(e.heading));
+      }
+      const r = e.repo;
+      const isCurrent = r.cwd === current?.cwd;
+      const name = e.depth ? repoLabel(r).split("/").pop() : repoLabel(r);
+      return h_flex().id("repo-" + r.cwd).h(rowH).flex_none().pl(e.depth ? 26 : 10).pr(10).gap(8).items_center()
+        .rounded(5)
+        .bg(r === highlighted ? t.hover : isCurrent ? t.selected : "#00000000")
+        .cursor_pointer().hover((st) => st.bg(t.hover))
+        .tooltip(r.cwd)
+        .on_click((_e, cx) => { this.setRepoMenu(false, cx); this.chooseRepo(r, cx); })
+        .when(e.depth > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("└")))
+        .child(div().flex_shrink_0().max_w(180).truncate().text_size(13).text_color(t.foreground).child(name))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(r.branch || ""))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(r.count)))
+        .child(div().flex_none().w(12).text_size(11.5).text_color(t.accent).child(isCurrent ? "✓" : ""));
+    });
+    const footer = h_flex().h(26).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(
+        this.scanError ? "Scan failed" :
+          `${rows.length} with changes` + (this.repos.length > rows.length ? ` · ${this.repos.length - rows.length} unavailable` : "")))
+      .child(div().id("rescan").flex_none().text_size(11).text_color(t.accent).cursor_pointer()
+        .on_click((_e, cx) => this.scanWorkspace(cx)).child(this.scanning ? "Scanning…" : "Refresh"));
+    return v_flex().id(inPopover ? "repo-menu" : "workspace-repos").p(4).gap(1)
+      .when(inPopover, (el) => el
+        .w(Math.max(260, Math.min(460, this.size.width - 24)))
+        .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
+        .track_focus(this.repoMenuFocus)
+        .on_key_down((e, cx) => this.repoMenuKey(e, cx)))
+      .child(v_flex().id("repo-menu-rows").gap(1).max_h(rowH * 12).overflow_y_scrollbar().children(list))
+      .child(footer);
+  }
+
+  // The header's "repo › branch" chip. With somewhere else to go it opens the
+  // repo menu; otherwise it is the branch alone, as it always was.
+  repoChip(t, { maxW, row }) {
+    const branch = this.status?.branch ?? "";
+    const current = this.workspaceRepo ?? this.ownRepo();
+    if (!this.showPicker()) {
+      if (!branch) return null;
+      return div().px(6).py(1).rounded(4).border_1().border_color(t.border)
+        .text_size(10.5).text_color(t.muted).truncate().max_w(maxW).child(branch);
+    }
+    const others = this.changedRepos().filter((r) => r.cwd !== current?.cwd).length;
+    const repoName = current ? (current.kind === "Worktree" ? current.primary : repoLabel(current)) : "Choose repository";
+    const wt = current?.kind === "Worktree" ? repoLabel(current).split("/").pop() : null;
+    const trigger = h_flex().id("repo-chip").h(row ? 24 : 22).px(7).gap(5).items_center()
+      .min_w(0).max_w(maxW).rounded(5).border_1()
+      .border_color(this.repoMenuOpen ? t.accent : t.border)
+      .bg(this.repoMenuOpen ? t.selected : "#00000000")
+      .cursor_pointer().hover((st) => st.bg(t.hover))
+      .tooltip(current ? `${current.cwd}${branch ? " · " + branch : ""}  (g)` : "Choose a repository (g)")
+      .child(div().flex_shrink_0().max_w(160).truncate().text_size(11.5).text_color(t.foreground).child(repoName))
+      .when(Boolean(wt), (el) => el.child(div().flex_shrink_0().max_w(90).truncate().text_size(10.5).text_color(t.accent).child(wt)))
+      .when(Boolean(branch), (el) => el
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("›"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(branch)))
+      .when(others > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).child(`+${others}`)))
+      .child(div().flex_none().text_size(9).text_color(t.muted).child("▾"));
+    return Popover.new("repo-popover")
+      .anchor("top_left")
+      .open(this.repoMenuOpen)
+      .on_open_change((open, cx) => this.setRepoMenu(open, cx))
+      .track_focus(this.repoMenuFocus)
+      .trigger(trigger)
+      .content(this.repoMenuList(t, { inPopover: true }));
+  }
+
+  // The terminal's folder is not a repository: the panel is the repo list.
+  workspaceList(t) {
+    return v_flex().flex_none()
+      .child(div().px(12).pt(10).pb(4).text_size(12).text_color(t.dim).child("Choose a changed repository"))
+      .child(this.repoMenuList(t, { inPopover: false }));
   }
 
   async api(sub, args = [], loc = null) {
@@ -1390,6 +1518,8 @@ export default class OmniDiffMod extends View {
           this.stepChunk(1, cx);
         } else if (cmd === "prev_chunk") {
           this.stepChunk(-1, cx);
+        } else if (cmd === "repo_menu") {
+          if (this.showPicker()) this.setRepoMenu(!this.repoMenuOpen, cx);
         } else if (cmd === "toggle_view") {
           this.cycleViewMode(cx);
         } else if (cmd === "toggle_wrap") {
@@ -3074,6 +3204,12 @@ export default class OmniDiffMod extends View {
     if (mod) return;
 
     switch (e.key) {
+      case "g":
+        if (this.showPicker()) {
+          this.setRepoMenu(true, cx);
+          cx.stop_propagation();
+        }
+        break;
       case "a":
       case "c":
         if (this.diff || this.aiQueue.length > 0) {
@@ -5193,6 +5329,17 @@ export default class OmniDiffMod extends View {
       );
   }
 
+  // About how wide the header must be for the title, the whole repo chip and
+  // the buttons to share one line (chip text at ~6.5 px a character).
+  oneLineHeaderWidth(undoCount) {
+    const current = this.workspaceRepo ?? this.ownRepo();
+    const wt = current?.kind === "Worktree" ? repoLabel(current).split("/").pop() : "";
+    const repo = current ? (current.kind === "Worktree" ? current.primary : repoLabel(current)) : "Choose repository";
+    const chars = repo.length + wt.length + (this.status?.branch ?? "").length;
+    const chip = 70 + chars * 6.5;
+    return 130 + chip + 250 + (undoCount > 0 ? 90 : 0);
+  }
+
   renderHeader(t, pal) {
     const overlayId = props()?.overlay;
     const mode = this.effectiveViewMode();
@@ -5226,7 +5373,15 @@ export default class OmniDiffMod extends View {
             .text_color(active ? t.foreground : t.muted)
         );
 
-    return h_flex()
+    // With the repo chooser the header takes two lines: the title and
+    // "repo › branch" first, the buttons under it. Without it, one line as before.
+    // In a wide panel it all fits on one line; two only when the chip and the buttons would collide.
+    const twoLines = this.showPicker() && this.size.width < this.oneLineHeaderWidth(undoCount);
+    const chip = this.repoChip(t, {
+      maxW: this.showPicker() ? Math.max(140, this.size.width - (twoLines ? 150 : 400)) : narrowHeader ? 84 : 140,
+      row: false,
+    });
+    const title = h_flex()
       .h(40)
       .flex_none()
       .px(narrowHeader ? 9 : 12)
@@ -5236,25 +5391,11 @@ export default class OmniDiffMod extends View {
       .border_b(1)
       .border_color(t.border)
       .bg(t.chrome)
-      .child(svg(`${ICONS}/omnidiff.svg`).size(15).text_color(t.accent))
+      .child(svg(`${ICONS}/omnidiff.svg`).size(15).flex_none().text_color(t.accent))
       .when(!ultraNarrow, (el) =>
         el.child(div().flex_none().font_semibold().whitespace_nowrap().child("OmniDiff"))
       )
-      .when(Boolean(this.status?.branch), (el) =>
-        el.child(
-          div()
-            .px(6)
-            .py(1)
-            .rounded(4)
-            .border_1()
-            .border_color(t.border)
-            .text_size(10.5)
-            .text_color(t.muted)
-            .truncate()
-            .max_w(narrowHeader ? 84 : 140)
-            .child(this.status.branch)
-        )
-      )
+      .when(Boolean(chip), (el) => el.child(chip))
       .when(!this.status?.omnidiff_bin && Boolean(this.status), (el) =>
         el.child(
           div()
@@ -5267,8 +5408,12 @@ export default class OmniDiffMod extends View {
             .text_color(t.ansi3)
             .child("fallback")
         )
-      )
-      .child(div().flex_1().min_w(0))
+      );
+    const presetName = this.preset === "minimal" ? "Minimal" : this.preset === "full" ? "Full" : "Auto";
+    const buttons = h_flex()
+      .flex_none()
+      .gap(narrowHeader ? 4 : 6)
+      .items_center()
       .when(undoCount > 0, (el) =>
         el.child(
           h_flex()
@@ -5315,24 +5460,17 @@ export default class OmniDiffMod extends View {
           .text_size(10.5)
           .whitespace_nowrap()
           .text_color(t.muted)
-          .tooltip("Cycle OmniDiff render preset (Minimal / Full / Auto)")
+          .tooltip(
+            "How much is painted inside a changed line. Minimal: only the tokens that carry meaning. " +
+              "Full: also brackets, separators and re-indents. Auto: omnidiff's own saved setting. Click to cycle."
+          )
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {
             this.handle.focus();
             this.cyclePreset(cx);
           })
-          .child(
-            this.preset === "minimal"
-              ? narrowHeader
-                ? "Min"
-                : "Minimal"
-              : this.preset === "full"
-                ? "Full"
-                : narrowHeader
-                  ? "Auto"
-                  : "Auto preset"
-          )
+          .child(presetName)
       )
       .child(
         iconBtn(
@@ -5387,7 +5525,27 @@ export default class OmniDiffMod extends View {
           )
         )
       );
+    if (!twoLines) return title.child(div().flex_1().min_w(0)).child(buttons);
+    // Two lines share one block: tight rows, buttons left-aligned under the logo.
+    return v_flex()
+      .flex_none()
+      .pt(4)
+      .pb(6)
+      .gap(2)
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .child(title.h(32).border_b(0))
+      .child(
+        h_flex()
+          .h(28)
+          .flex_none()
+          .px(narrowHeader ? 6 : 9)
+          .items_center()
+          .child(buttons)
+      );
   }
+
 
   renderAiComposer(t, pal) {
     const hasSel = Boolean(this.lineSelection);
@@ -6000,8 +6158,8 @@ export default class OmniDiffMod extends View {
         this.stackedH = Math.round(this.stackDrag.h + (e.position.y - this.stackDrag.y));
         cx.notify();
       })
-      .when(this.showPicker(), (el) => el.child(this.workspaceList(t)))
       .child(this.renderHeader(t, pal))
+
       .child(
         (wide ? h_flex().items_stretch() : v_flex())
           .id("omnidiff-body")

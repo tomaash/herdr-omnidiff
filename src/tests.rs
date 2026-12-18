@@ -1018,6 +1018,8 @@ fn folder_scan_finds_changed_repos_worktrees_and_skips_clean_ones() {
 
     let entries = crate::scan::scan_folder(&root, 3);
     assert_eq!(entries[1].primary.as_deref(), Some("app"));
+    assert!(entries[0].branch.is_some(), "main checkout reports its branch");
+    assert_eq!(entries[1].branch.as_deref(), Some("x"), "worktree reports its branch");
     assert_eq!(entries[0].files.as_ref().unwrap(), &vec!["new.txt".to_string()]);
 }
 
@@ -1038,4 +1040,13 @@ fn folder_scan_respects_depth_and_includes_the_enclosing_repo() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].cwd.as_deref(), Some(inside.to_str().unwrap()));
     assert_eq!(rows[0].name, inside.display().to_string());
+}
+
+#[test]
+fn folder_scan_branch_header_is_parsed() {
+    use crate::scan::branch_name;
+    assert_eq!(branch_name("main...origin/main [ahead 1, behind 2]"), "main");
+    assert_eq!(branch_name("feat/x"), "feat/x");
+    assert_eq!(branch_name("No commits yet on main"), "main");
+    assert_eq!(branch_name("HEAD (no branch)"), "detached HEAD");
 }

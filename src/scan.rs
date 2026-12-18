@@ -33,6 +33,8 @@ pub struct ScanEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
@@ -129,6 +131,7 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
         kind: None,
         primary: None,
         cwd: None,
+        branch: None,
         count: None,
         files: None,
         error: true,
@@ -139,6 +142,7 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
         &[
             "status",
             "--porcelain=v1",
+            "--branch",
             "-z",
             "--no-renames",
             "-unormal",
@@ -147,11 +151,15 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
     ) else {
         return Some(failed());
     };
-    let files: Vec<String> = out
-        .split(|b| *b == 0)
-        .filter(|row| row.len() > 3)
-        .map(|row| String::from_utf8_lossy(&row[3..]).into_owned())
-        .collect();
+    let mut branch = None;
+    let mut files: Vec<String> = Vec::new();
+    for row in out.split(|b| *b == 0) {
+        if let Some(head) = row.strip_prefix(b"## ") {
+            branch = Some(branch_name(&String::from_utf8_lossy(head)));
+        } else if row.len() > 3 {
+            files.push(String::from_utf8_lossy(&row[3..]).into_owned());
+        }
+    }
     if files.is_empty() {
         return None;
     }
@@ -177,8 +185,20 @@ fn status_entry(root: &Path, repo: &Path) -> Option<ScanEntry> {
         kind: Some(kind),
         primary: Some(primary),
         cwd: Some(repo.display().to_string()),
+        branch,
         count: Some(files.len()),
         files: Some(files.into_iter().take(MAX_FILES).collect()),
         error: false,
     })
+}
+
+/// The branch from `git status --branch`'s header: `main...origin/main [ahead 1]`,
+/// `No commits yet on main`, or `HEAD (no branch)` when detached.
+pub(crate) fn branch_name(head: &str) -> String {
+    let head = head.strip_prefix("No commits yet on ").unwrap_or(head);
+    if head.starts_with("HEAD (no branch)") {
+        return "detached HEAD".to_string();
+    }
+    let head = head.split(" [").next().unwrap_or(head);
+    head.split("...").next().unwrap_or(head).trim().to_string()
 }
