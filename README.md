@@ -47,7 +47,7 @@ An AST-aware, content-aware Git diff, code-review, and hunk-staging mod for **[H
 
 ### Folder Mode
 
-OmniDiff follows the focused terminal. Click the `repo › branch ▾` chip or press `g` to switch checkouts. The `+N` badge counts other checkouts with open changes. Outside a repository the panel itself shows the chooser. Use ↑/↓ and Enter to pick a row, or Esc to close the popover.
+OmniDiff follows the focused terminal. Click the `repo › branch ▾` chip or press `g` to switch checkouts. The `+N` badge counts other checkouts with open changes. In a parent folder the same dropdown stays in the header. OmniDiff uses your last explicit selection, then the first checkout with open changes, then the most recently committed checkout. If several inactive checkouts remain, use the dropdown to choose one. Use ↑/↓ and Enter to pick a row, or Esc to close the popover.
 
 - **Open changes** groups repositories and worktrees with uncommitted files. Select one to review its working tree.
 - **Recently committed** shows clean checkouts whose HEAD was committed in the last hour, newest first. Select one to review that commit. The time comes from Git’s committer timestamp, so a checkout or pull alone does not reset the clock.

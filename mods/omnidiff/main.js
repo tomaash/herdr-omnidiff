@@ -1279,6 +1279,13 @@ export default class OmniDiffMod extends View {
     return !(rows.length === 1 && this.ownRepo() === rows[0]);
   }
 
+  folderHint() {
+    if (!this.notARepo()) return this.error;
+    if (this.scanError) return "Scan failed";
+    if (this.scannedRootKey !== this.rootKey()) return "Scanning…";
+    return this.availableRepos().length ? "Choose a repository above" : "No repositories found here";
+  }
+
   notARepo() {
     return !this.workspaceRepo && /not a git repository/.test(this.error ?? "");
   }
@@ -1330,11 +1337,8 @@ export default class OmniDiffMod extends View {
             this.repoMenuOpen = false;
             this.refreshStatus(cx);
           }
-        } else if (!this.busy && !this.pendingOps) {
-          const changed = this.changedRepos();
-          const pick = changed.find(r => r.cwd === shared(`omnidiff.lastRepo:${key}`)) ??
-            this.ownRepo() ?? (repos.length === 1 ? changed[0] : null);
-          if (pick && pick !== this.ownRepo()) this.chooseRepo(pick, cx);
+        } else {
+          this.selectFolderDefault(cx);
         }
       } catch (_) {
         this.scanError = true;
@@ -1346,7 +1350,17 @@ export default class OmniDiffMod extends View {
     });
   }
 
-  chooseRepo(repo, cx, recent = false) {
+  selectFolderDefault(cx) {
+    if (!this.notARepo() || this.loadingStatus || this.repoMenuOpen || this.ownRepo()) return;
+    const last = shared(`omnidiff.lastRepo:${this.rootKey()}`);
+    const repos = this.availableRepos();
+    const pick = repos.find(r => r.cwd === last) ??
+      this.repoMenuEntries().find(e => e.repo)?.repo ??
+      (repos.length === 1 ? repos[0] : null);
+    if (pick) this.chooseRepo(pick, cx, false, false);
+  }
+
+  chooseRepo(repo, cx, recent = false, remember = true) {
     if (!repo.cwd || this.busy || this.pendingOps || this.loadingDiff || this.loadingStatus) return;
     if (this.commitMessage || this.askOpen || this.aiQueue.length) {
       this.banner = "Finish your draft before switching repositories";
@@ -1355,7 +1369,7 @@ export default class OmniDiffMod extends View {
     }
     this.repoMenuOpen = false;
     this.showAllRepos = false;
-    setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
+    if (remember) setShared(`omnidiff.lastRepo:${this.rootKey()}`, repo.cwd);
     this.workspaceRepo = repo;
     this.scope = recent ? "commits" : "all";
     this.lineSelection = null;
@@ -1451,13 +1465,11 @@ export default class OmniDiffMod extends View {
     cx.notify();
   }
 
-  // The rows of the repo menu: the popover's content, or the whole panel when
-  // the terminal's folder is not a repository itself.
-  repoMenuList(t, { inPopover }) {
+  repoMenuList(t) {
     const entries = this.repoMenuEntries();
     const rows = entries.filter(e => e.repo || e.toggle);
     const current = this.workspaceRepo ?? this.ownRepo();
-    const highlighted = inPopover ? rows[this.repoMenuIdx] : null;
+    const highlighted = rows[this.repoMenuIdx];
     const rowH = 28;
     const list = entries.map((e, i) => {
       if (e.heading) {
@@ -1492,12 +1504,11 @@ export default class OmniDiffMod extends View {
           `${this.changedRepos().length} with changes` + (unavailable ? ` · ${unavailable} unavailable` : "")))
       .child(div().id("rescan").flex_none().text_size(11).text_color(t.accent).cursor_pointer()
         .on_click((_e, cx) => this.scanWorkspace(cx)).child(this.scanning ? "Scanning…" : "Refresh"));
-    return v_flex().id(inPopover ? "repo-menu" : "workspace-repos").p(4).gap(1)
-      .when(inPopover, (el) => el
-        .w(Math.max(260, Math.min(460, this.size.width - 24)))
-        .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
-        .track_focus(this.repoMenuFocus)
-        .on_key_down((e, cx) => this.repoMenuKey(e, cx)))
+    return v_flex().id("repo-menu").p(4).gap(1)
+      .w(Math.max(260, Math.min(460, this.size.width - 24)))
+      .bg(t.surface).border_1().border_color(t.border).rounded(8).shadow_lg()
+      .track_focus(this.repoMenuFocus)
+      .on_key_down((e, cx) => this.repoMenuKey(e, cx))
       .child(v_flex().id("repo-menu-rows").gap(1).max_h(rowH * 12).overflow_y_scrollbar().children(list))
       .child(footer);
   }
@@ -1534,14 +1545,7 @@ export default class OmniDiffMod extends View {
       .on_open_change((open, cx) => this.setRepoMenu(open, cx))
       .track_focus(this.repoMenuFocus)
       .trigger(trigger)
-      .content(this.repoMenuList(t, { inPopover: true }));
-  }
-
-  // The terminal's folder is not a repository: the panel is the repo list.
-  workspaceList(t) {
-    return v_flex().flex_none()
-      .child(div().px(12).pt(10).pb(4).text_size(12).text_color(t.dim).child("Choose a repository"))
-      .child(this.repoMenuList(t, { inPopover: false }));
+      .content(this.repoMenuList(t));
   }
 
   async api(sub, args = [], loc = null) {
@@ -2022,6 +2026,7 @@ export default class OmniDiffMod extends View {
         }
       } finally {
         this.loadingStatus = false;
+        this.selectFolderDefault(cx);
         cx.notify();
       }
     });
@@ -4777,6 +4782,7 @@ export default class OmniDiffMod extends View {
   }
 
   historyMenu(t) {
+    if (!this.status) return div().px(5).text_size(10.5).text_color(t.dim).child("Commits ▾");
     const active = this.scope === "commits";
     const trigger = div().id("scope-commits").flex_none().px(5).py(4).rounded(5)
       .cursor_pointer().hover(s => s.bg(t.hover)).text_size(10.5).whitespace_nowrap()
@@ -4956,7 +4962,7 @@ export default class OmniDiffMod extends View {
         el
           .w_full()
           .flex_none()
-          .h(this.stackedListHeight(files.length))
+          .h(!files.length && this.scope !== "commits" ? 32 : this.stackedListHeight(files.length))
           .border_b(1)
           .border_color(t.border)
       )
@@ -4991,14 +4997,14 @@ export default class OmniDiffMod extends View {
           .overflow_y_scrollbar()
           .p(5)
           .children(files.map((f) => this.renderFileRow(f, t, pal)))
-          .when(!files.length, (el) =>
+          .when(!files.length && (fullHeight || this.scope === "commits"), (el) =>
             el.child(
               div()
                 .p(10)
                 .text_size(11.5)
                 .text_color(t.dim)
                 .child(
-                  this.error ||
+                  this.folderHint() ||
                     (this.loadingStatus
                       ? "Scanning repository…"
                       : this.scope === "staged"
@@ -5317,7 +5323,7 @@ export default class OmniDiffMod extends View {
                 .text_size(12.5)
                 .text_color(t.dim)
                 .child(
-                  this.error ||
+                  this.folderHint() ||
                     (this.loadingDiff
                       ? "Computing AST diff…"
                       : this.activeFiles().length
@@ -6186,31 +6192,6 @@ export default class OmniDiffMod extends View {
 
     const aiComposer = this.renderAiComposer(t, pal);
 
-    // Outside a repository the chooser fills the panel.
-    if (this.notARepo()) {
-      const scanned = this.scannedRootKey === this.rootKey();
-      return v_flex()
-        .size_full()
-        .bg(t.background)
-        .text_color(t.foreground)
-        .child(
-          this.availableRepos().length
-            ? this.workspaceList(t)
-            : div()
-                .px(12)
-                .py(10)
-                .text_size(12)
-                .text_color(t.dim)
-                .child(
-                  this.scanError
-                    ? "Scan failed"
-                    : scanned
-                      ? "No repositories found here"
-                      : "Scanning…"
-                )
-        );
-    }
-
     return v_flex()
       .id("omnidiff-root")
       .size_full()
@@ -6256,7 +6237,7 @@ export default class OmniDiffMod extends View {
           .when(!this.sidebarCollapsed, (el) =>
             el.child(this.renderSidebarOrList(t, pal, wide))
           )
-          .when(!wide && !this.sidebarCollapsed, (el) =>
+          .when(!wide && !this.sidebarCollapsed && (this.activeFiles().length > 0 || this.scope === "commits"), (el) =>
             el.child(this.stackHandle(t, this.activeFiles().length))
           )
           .child(this.renderDiffPane(t, pal))
@@ -6288,6 +6269,6 @@ export default class OmniDiffMod extends View {
             )
         )
       )
-      .when(this.scope !== "commits", (el) => el.child(this.renderFooter(t)));
+      .when(Boolean(this.status) && this.scope !== "commits", (el) => el.child(this.renderFooter(t)));
   }
 }
